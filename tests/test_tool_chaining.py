@@ -56,3 +56,25 @@ class ToolChainingTests(unittest.TestCase):
             brain.handle_command("Read it.")
 
         self.assertEqual(calls, ["12"])
+
+    def test_validation_error_appends_matching_tool_result(self):
+        bad_call = {"message": {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "bad_1", "function": {"name": "", "arguments": {}}}
+        ]}}
+        final = {"message": {"role": "assistant", "content": "Recovered.", "tool_calls": []}}
+        seen_messages = []
+
+        def fake_model(messages, *args, **kwargs):
+            seen_messages.append(list(messages))
+            return (bad_call, None) if len(seen_messages) == 1 else (final, None)
+
+        with patch.object(dialogue, "_call_model_with_error_handling", side_effect=fake_model):
+            reply = brain.handle_command("Do something.")
+
+        self.assertEqual(reply, "Recovered.")
+        self.assertEqual(len(seen_messages), 2)
+        second_turn = seen_messages[1]
+        tool_msgs = [m for m in second_turn if m.get("role") == "tool"]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertEqual(tool_msgs[0].get("id"), "bad_1")
+

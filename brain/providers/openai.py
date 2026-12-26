@@ -198,8 +198,8 @@ def _describe_image_openai_compatible(
 
     b64 = base64.b64encode(image_bytes).decode("ascii")
     if not is_api_key_transport_secure(base_url, api_key):
-        raise RuntimeError(
-            f"{provider_label} requires HTTPS when an API key is configured; "
+        return (
+            f"I can't look at the screen - {provider_label} requires HTTPS when an API key is configured; "
             "HTTP is allowed only for loopback endpoints."
         )
     headers = {"Content-Type": "application/json"}
@@ -217,9 +217,17 @@ def _describe_image_openai_compatible(
                 ],
             }
         ],
-        "max_tokens": 200,
-        "temperature": 0.2,
     }
+    is_reasoning = provider_label == "OpenAI" and str(model).startswith(("gpt-5", "o1", "o3", "o4"))
+    if provider_label != "OpenAI":
+        body["temperature"] = 0.2
+    if is_reasoning:
+        body["reasoning_effort"] = "low"
+        body["max_completion_tokens"] = 600
+    elif provider_label == "OpenAI":
+        body["max_completion_tokens"] = 200
+    else:
+        body["max_tokens"] = 200
 
     url = base_url.rstrip("/") + "/chat/completions"
     try:

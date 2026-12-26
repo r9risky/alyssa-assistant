@@ -51,6 +51,18 @@ class TestMessagesToGemini(unittest.TestCase):
         self.assertEqual(response["response"], {"result": "Opened Chrome."})
         self.assertEqual(response["id"], "call_1")
 
+    def test_parallel_tool_results_are_coalesced_into_single_user_turn(self):
+        messages = [
+            {"role": "tool", "name": "open_app", "content": "Opened Chrome.", "id": "call_1"},
+            {"role": "tool", "name": "volume_up", "content": "Volume up.", "id": "call_2"},
+        ]
+        _, contents = gemini._messages_to_gemini(messages)
+        self.assertEqual(len(contents), 1)
+        self.assertEqual(contents[0]["role"], "user")
+        self.assertEqual(len(contents[0]["parts"]), 2)
+        self.assertEqual(contents[0]["parts"][0]["functionResponse"]["id"], "call_1")
+        self.assertEqual(contents[0]["parts"][1]["functionResponse"]["id"], "call_2")
+
 
 class TestMessagesToOpenAI(unittest.TestCase):
     def test_tool_call_arguments_are_json_encoded_strings(self):
@@ -72,6 +84,36 @@ class TestMessagesToOpenAI(unittest.TestCase):
         messages = [{"role": "tool", "id": "call_1", "content": "Opened Chrome."}]
         out = openai._messages_to_openai(messages)
         self.assertEqual(out[0], {"role": "tool", "tool_call_id": "call_1", "content": "Opened Chrome."})
+
+    def test_openai_vision_uses_reasoning_params_for_gpt5_and_handles_insecure_http(self):
+        captured = {}
+
+        class DummyResp:
+            def raise_for_status(self): pass
+            def json(self):
+                return {"choices": [{"message": {"content": "A desktop screenshot."}}]}
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            captured["body"] = json
+            return DummyResp()
+
+        with patch.object(openai._HTTP_SESSION, "post", side_effect=fake_post):
+            reply = openai._describe_image_openai_compatible(
+                b"img", "image/jpeg", "What is this?",
+                "https://api.openai.com/v1", "sk-test", "gpt-5-mini", "OpenAI",
+            )
+        self.assertEqual(reply, "A desktop screenshot.")
+        self.assertNotIn("max_tokens", captured["body"])
+        self.assertNotIn("temperature", captured["body"])
+        self.assertEqual(captured["body"]["reasoning_effort"], "low")
+        self.assertGreaterEqual(captured["body"]["max_completion_tokens"], 200)
+
+        # Insecure non-loopback HTTP returns an error string instead of raising RuntimeError.
+        err = openai._describe_image_openai_compatible(
+            b"img", "image/jpeg", "What is this?",
+            "http://example.com/v1", "sk-test", "gpt-5-mini", "OpenAI",
+        )
+        self.assertIn("HTTPS", err)
 
 
 class TestMessagesToAnthropic(unittest.TestCase):
@@ -98,6 +140,18 @@ class TestMessagesToAnthropic(unittest.TestCase):
         self.assertEqual(block["type"], "tool_result")
         self.assertEqual(block["tool_use_id"], "call_1")
         self.assertEqual(block["content"], "Opened Chrome.")
+
+    def test_parallel_tool_results_are_coalesced_into_single_user_turn(self):
+        messages = [
+            {"role": "tool", "id": "call_1", "content": "Opened Chrome."},
+            {"role": "tool", "id": "call_2", "content": "Volume up."},
+        ]
+        _, out = anthropic._messages_to_anthropic(messages)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["role"], "user")
+        self.assertEqual(len(out[0]["content"]), 2)
+        self.assertEqual(out[0]["content"][0]["tool_use_id"], "call_1")
+        self.assertEqual(out[0]["content"][1]["tool_use_id"], "call_2")
 
 
 class TestTextCleanupHelpers(unittest.TestCase):
