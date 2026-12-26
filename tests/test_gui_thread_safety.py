@@ -153,3 +153,52 @@ def test_tools_do_not_create_widgets_on_the_worker_thread():
         for hit in _module_level_qt_constructions(path)
     ]
     assert offenders == []
+
+
+def test_app_shell_never_connects_bare_lambdas_to_bridge_signals():
+    """Receiverless lambdas on worker-emitted signals run off the Qt GUI thread."""
+    tree = ast.parse((ROOT / "overlay" / "app_shell.py").read_text(encoding="utf-8"))
+    offenders = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "connect"
+            and isinstance(node.func.value, ast.Attribute)
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id == "bridge"
+            and node.args
+            and isinstance(node.args[0], ast.Lambda)
+        ):
+            offenders.append(f"overlay/app_shell.py:{node.lineno} bridge.{node.func.value.attr}.connect(lambda ...)")
+    assert offenders == []
+
+
+def test_bound_mood_slots_queue_onto_gui_thread_from_worker(qapp):
+    from PySide6.QtCore import QObject, QThread
+    from overlay import Bridge
+
+    class MoodReceiver(QObject):
+        def __init__(self):
+            super().__init__()
+            self.seen = []
+
+        def set_thinking_mood(self):
+            self.seen.append(("thinking", QThread.currentThread()))
+
+        def set_neutral_mood(self):
+            self.seen.append(("neutral", QThread.currentThread()))
+
+    bridge = Bridge()
+    receiver = MoodReceiver()
+    bridge.thinking_signal.connect(receiver.set_thinking_mood)
+    bridge.talk_end_signal.connect(receiver.set_neutral_mood)
+
+    def worker():
+        bridge.thinking_signal.emit()
+        bridge.talk_end_signal.emit()
+
+    _run_in_worker(qapp, worker)
+    qapp.processEvents()
+    assert receiver.seen == [("thinking", qapp.thread()), ("neutral", qapp.thread())]
+

@@ -442,6 +442,14 @@ class CompanionWindow(
         self.update()
         return f"Mood set to {mood}."
 
+    def set_thinking_mood(self) -> None:
+        """Bound QObject slot for bridge.thinking_signal (auto-queues to GUI thread)."""
+        self.set_mood("thinking")
+
+    def set_neutral_mood(self) -> None:
+        """Bound QObject slot for bridge.talk_end_signal (auto-queues to GUI thread)."""
+        self.set_mood("neutral")
+
     def _on_expressive_physics_tick(self):
         if not self.isVisible():
             return

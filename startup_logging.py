@@ -131,7 +131,10 @@ class _SafeRotatingFileHandler(RotatingFileHandler):
         except OSError:
             self._retry_at = time.monotonic() + self._RETRY_SECONDS
             if self.stream is None:
-                self.stream = self._open()
+                try:
+                    self.stream = self._open()
+                except OSError:
+                    self.stream = None
 
 
 class _Tee:
@@ -142,13 +145,21 @@ class _Tee:
         self._buffer = ""
         self._lock = threading.Lock()
 
+    def _write_original(self, text):
+        if self._original is None:
+            return
+        try:
+            self._original.write(text)
+        except UnicodeEncodeError:
+            enc = getattr(self._original, "encoding", None) or "ascii"
+            self._original.write(text.encode(enc, errors="replace").decode(enc, errors="replace"))
+
     def write(self, text):
         if not text:
             return 0
         if getattr(_in_tee, "active", False):
             # Logging's own error report while we were logging: console only.
-            if self._original is not None:
-                self._original.write(text)
+            self._write_original(text)
             return len(text)
         _in_tee.active = True
         try:
@@ -158,8 +169,7 @@ class _Tee:
 
     def _write(self, text):
         with self._lock:
-            if self._original is not None:
-                self._original.write(text)
+            self._write_original(text)
             self._buffer += text
             while "\n" in self._buffer:
                 line, self._buffer = self._buffer.split("\n", 1)
@@ -172,12 +182,16 @@ class _Tee:
     def flush(self):
         if getattr(_in_tee, "active", False):
             return
-        with self._lock:
-            if self._buffer:
-                self._logger.log(self._level, redact_sensitive_text(self._buffer))
-                self._buffer = ""
-            if self._original is not None:
-                self._original.flush()
+        _in_tee.active = True
+        try:
+            with self._lock:
+                if self._buffer:
+                    self._logger.log(self._level, redact_sensitive_text(self._buffer))
+                    self._buffer = ""
+                if self._original is not None:
+                    self._original.flush()
+        finally:
+            _in_tee.active = False
 
     def isatty(self):
         return bool(self._original and self._original.isatty())

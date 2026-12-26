@@ -278,7 +278,7 @@ def run_with_assistant(assistant_loop_fn):
     bridge.steps_signal.connect(bubble.show_steps)
     bridge.fondness_signal.connect(hover_pill.refresh_state)
     bridge.thinking_signal.connect(bubble.show_thinking)
-    bridge.thinking_signal.connect(lambda: window.set_mood("thinking"))
+    bridge.thinking_signal.connect(window.set_thinking_mood)
     bridge.mood_signal.connect(window.set_mood)
     # Bound QObject methods only (not lambdas): background emits auto-queue to the GUI thread.
     bridge.error_signal.connect(window.show_error)
@@ -286,7 +286,7 @@ def run_with_assistant(assistant_loop_fn):
     bridge.reply_pending_signal.connect(bubble.on_reply_pending)
     bridge.talk_start_signal.connect(window.start_talking)
     bridge.talk_end_signal.connect(window.stop_talking)
-    bridge.talk_end_signal.connect(lambda: window.set_mood("neutral"))
+    bridge.talk_end_signal.connect(window.set_neutral_mood)
     # Bubble linger/fade follows talk_start/talk_end, not a guess at show time.
     bridge.talk_start_signal.connect(bubble.on_talk_start)
     bridge.talk_end_signal.connect(bubble.on_talk_end)
