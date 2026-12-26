@@ -28,12 +28,27 @@ MAX_BACKUPS = 30
 MAX_FILE_BYTES = 1_000_000
 MAX_READ_CHARS = 6000
 
+UNTRUSTED_OUTPUTS = {"read_text_file"}
+
 TEXT_EXTENSIONS = {
     ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".yaml", ".yml", ".toml",
     ".ini", ".cfg", ".conf", ".log", ".xml", ".html", ".htm", ".css", ".rst", ".tex",
     ".py", ".js", ".ts", ".jsx", ".tsx", ".java", ".c", ".h", ".cpp", ".hpp", ".cs",
     ".go", ".rs", ".rb", ".php", ".lua", ".sql", ".srt",
 }  # no .bat/.ps1/.vbs/.reg: writing those is running code later
+
+# Hidden/config folders and credential filenames inside ~ that a prompt-injected
+# read or edit must never touch.
+_SENSITIVE_DIR_PARTS = frozenset({
+    ".ssh", ".aws", ".gnupg", ".gpg", ".kube", ".docker", ".config",
+    ".claude", ".git", ".npm", "appdata",
+})
+_SENSITIVE_NAME_MARKERS = (
+    "credential", "secret", "token", "password", "apikey", "api_key", "private_key",
+)
+_SENSITIVE_EXACT_NAMES = frozenset({
+    "hosts.yml", ".env", ".netrc", ".pypirc", ".npmrc", ".git-credentials",
+})
 
 
 def _home() -> str:
@@ -47,6 +62,22 @@ def _inside(path: str, folder: str) -> bool:
         return False
 
 
+def _is_sensitive_path(resolved: str, home_dir: str) -> bool:
+    try:
+        rel = os.path.relpath(resolved, home_dir)
+    except ValueError:
+        return True
+    parts = [p.lower() for p in rel.split(os.sep) if p and p != "."]
+    if any(part in _SENSITIVE_DIR_PARTS for part in parts[:-1]):
+        return True
+    basename = (parts[-1] if parts else "").lower()
+    if basename in _SENSITIVE_EXACT_NAMES or basename.startswith(".env."):
+        return True
+    if any(marker in basename for marker in _SENSITIVE_NAME_MARKERS):
+        return True
+    return False
+
+
 def _check_path(path: str, must_exist: bool = True):
     """(resolved_path, None) when allowed, else (None, reason to speak)."""
     if not (path or "").strip():
@@ -55,10 +86,13 @@ def _check_path(path: str, must_exist: bool = True):
     name = _friendly_file_name(resolved)
     if os.path.splitext(resolved)[1].lower() not in TEXT_EXTENSIONS:
         return None, f"I only edit plain text files, and {name} isn't one I can safely change."
-    if not _inside(resolved, _home()):
+    home_dir = _home()
+    if not _inside(resolved, home_dir):
         return None, f"I can only work with files inside your user folder, not {resolved}."
     if _inside(resolved, os.path.realpath(_BASE_DIR)):
         return None, "I can't edit my own files - change my settings in the Settings window instead."
+    if _is_sensitive_path(resolved, home_dir):
+        return None, f"I won't access {name} because it looks like a private config or credential file."
     if must_exist and not os.path.isfile(resolved):
         return None, f"I couldn't find {resolved}."
     if must_exist and os.path.getsize(resolved) > MAX_FILE_BYTES:
@@ -175,6 +209,8 @@ def create_text_file(path: str, content: str = "", confirmed: bool = False) -> s
     if problem:
         return problem
     name = _friendly_file_name(resolved)
+    if len((content or "").encode("utf-8")) > MAX_FILE_BYTES:
+        return f"{name} is too big for me to create safely."
     if os.path.exists(resolved):
         return f"{name} already exists - I can add to it or change part of it instead."
     if not os.path.isdir(os.path.dirname(resolved)):
@@ -198,17 +234,29 @@ def undo_last_file_edit(confirmed: bool = False) -> str:
         return "There's no file edit to undo."
     meta_path = os.path.join(BACKUP_DIR, entries[-1])
     copy = meta_path[: -len(".json")]
-    with open(meta_path, "r", encoding="utf-8") as f:
-        meta = json.load(f)
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError) as e:
+        return f"Couldn't read the backup metadata: {e}"
+    if not isinstance(meta, dict) or not isinstance(meta.get("path"), str):
+        return "The last backup record is damaged, so I can't undo it safely."
     target = meta["path"]
-    name = _friendly_file_name(target)
+    if os.path.islink(target):
+        return "I won't restore over a symbolic link."
+    resolved, problem = _check_path(target, must_exist=False)
+    if problem:
+        return problem
+    name = _friendly_file_name(resolved)
     if not _approved(confirmed, f"undo my last change to {name}"):
         return "Cancelled by user."
     try:
         if meta.get("existed"):
-            shutil.copy2(copy, target)
-        elif os.path.exists(target):
-            os.remove(target)  # the edit created it
+            if not os.path.isfile(copy):
+                return f"The backup copy for {name} is missing."
+            shutil.copy2(copy, resolved)
+        elif os.path.exists(resolved):
+            os.remove(resolved)  # the edit created it
         os.remove(meta_path)
         if os.path.exists(copy):
             os.remove(copy)

@@ -534,12 +534,38 @@ def _friendly_file_name(path: str) -> str:
     return name or path  # drive root
 
 
+_EXECUTABLE_FILE_EXTENSIONS = frozenset({
+    ".exe", ".bat", ".cmd", ".com", ".msi", ".msp", ".ps1", ".psm1", ".psd1",
+    ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".lnk", ".scr",
+    ".reg", ".pif", ".jar", ".msc", ".cpl", ".inf", ".appref-ms",
+})
+_URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]+:")
+
+
+def _is_unsafe_open_target(raw_path: str) -> str | None:
+    stripped = (raw_path or "").strip()
+    if stripped.startswith(("\\\\", "//")):
+        return "I won't open network UNC paths directly."
+    if _URI_SCHEME_RE.match(stripped):
+        return "Use open_url for web links; open_file only opens local files."
+    return None
+
+
 def open_file(path: str) -> str:
     """Opens a specific file with its default associated application."""
     if not path or not str(path).strip():
         return "I need a file path before I can open anything."
-    path = _resolve_placeholder_user_path(path)
-    if not _confirm(f"open the file '{path}'"):
+    unsafe = _is_unsafe_open_target(str(path))
+    if unsafe:
+        return unsafe
+    path = _resolve_placeholder_user_path(str(path).strip())
+    if path.startswith(("\\\\", "//")):
+        return "I won't open network UNC paths directly."
+    ext = os.path.splitext(path)[1].lower()
+    if ext in _EXECUTABLE_FILE_EXTENSIONS:
+        if not _confirm(f"run the executable or script '{path}'", force=True):
+            return "Cancelled by user."
+    elif not _confirm(f"open the file '{path}'"):
         return "Cancelled by user."
     try:
         launched_quietly = False

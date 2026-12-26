@@ -112,8 +112,25 @@ _CONFIRMATION_GATED_TOOLS = {
 
 _UNTRUSTED_WEB_TOOLS = {"search_web", "summarize_webpage"}
 
+# Local tools whose output can carry attacker-controlled text (clipboard snippets,
+# open webpages on screen, downloaded files, local webhook events).
+_UNTRUSTED_LOCAL_TOOLS = {
+    "read_clipboard", "describe_screen", "read_text_file", "husk_code_companion",
+}
 
-_SAFE_AFTER_UNTRUSTED_WEB_TOOLS = _UNTRUSTED_WEB_TOOLS
+# Untrusted tools that expose private local/account data: once read, outbound web
+# fetches must not be allowed in the same turn (prevents indirect exfiltration).
+_PRIVATE_UNTRUSTED_TOOLS = {
+    "check_important_emails", "get_next_meeting", "get_todays_schedule",
+    "read_text_file", "read_clipboard", "describe_screen",
+}
+
+_UNTRUSTED_CONTENT_TOOLS = _UNTRUSTED_WEB_TOOLS | _UNTRUSTED_LOCAL_TOOLS
+
+# No tool is unconditionally allowed after untrusted content; summarize_webpage is
+# permitted only for URLs explicitly present in the user prompt or a prior search_web
+# result when no private data was read in the turn.
+_SAFE_AFTER_UNTRUSTED_WEB_TOOLS: set[str] = set()
 
 
 # Their output is already what she should say (the hello when she joins a call, the line to

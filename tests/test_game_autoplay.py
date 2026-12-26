@@ -97,3 +97,18 @@ def test_unchanged_screen_while_waiting_skips_model_calls():
         autoplay._play_loop(session)
     assert vision.call_count == 1  # the opponent never moved, so she never asked again
     assert session.skipped >= 1
+
+
+def test_blocks_non_game_desktop_windows_and_shells():
+    with mock.patch.object(autoplay, "_IS_WINDOWS", True), \
+         mock.patch.object(autoplay, "detect_active_game", return_value=None):
+        for target in ("PowerShell", "Command Prompt", "Visual Studio Code", "Google Chrome", "Alyssa"):
+            assert "only for games" in autoplay.play_game(game=target)
+
+    # Even if a generic name resolves to a shell window/process, play_game refuses it.
+    with mock.patch.object(autoplay, "_IS_WINDOWS", True), \
+         mock.patch.object(autoplay, "detect_active_game", return_value=None), \
+         mock.patch.object(autoplay, "_find_window", return_value=(123, "Administrator: Windows PowerShell")), \
+         mock.patch.object(autoplay, "_window_process_name", return_value="powershell.exe"):
+        assert "only for games" in autoplay.play_game(game="mywindow")
+

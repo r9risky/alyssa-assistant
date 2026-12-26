@@ -461,4 +461,10 @@ try:
 except ImportError:  # an older Alyssa.exe running this newer config.py
     _user_settings = None
 if _user_settings is not None:
-    _user_settings.apply(globals(), skip=_cred.SECRET_ENV_VARS)  # keys live in the keyring
+    _applied = _user_settings.apply(globals(), skip=_cred.SECRET_ENV_VARS)  # keys live in the keyring
+    if "SECURITY_PRESET" in _applied and "SECURITY_PERMISSIONS" not in _applied:
+        # Derive permissions from the saved preset (actions/confirmation.py hydrates it)
+        # instead of letting the default balanced dict silently override "careful".
+        SECURITY_PERMISSIONS = None
+        if str(SECURITY_PRESET).strip().lower() in ("ask_always", "lockdown") and "CONFIRM_BEFORE_ACTIONS" not in _applied:
+            CONFIRM_BEFORE_ACTIONS = True
