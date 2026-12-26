@@ -258,6 +258,7 @@ def _stream_command_reply(command: str, bridge=None, text_queue=None):
                 return
             show_and_feed(text + " ")
 
+        reply = ""
         try:
             reply = brain.handle_command(
                 command,
@@ -291,7 +292,6 @@ def _stream_command_reply(command: str, bridge=None, text_queue=None):
                     bridge.speak_signal.emit(visible_reply)
                     if found:
                         bridge.sources_signal.emit(found)
-            return reply, interrupt_result["audio"]
         finally:
             if steps:
                 bridge.steps_signal.emit([])  # the steps only show while she works
@@ -300,6 +300,7 @@ def _stream_command_reply(command: str, bridge=None, text_queue=None):
                 speaker.finish()
             response_done_event.set()
             _join_listener(listener_thread, stop_event)
+        return reply, interrupt_result["audio"]
 
 
 def run_watcher_loop(bridge=None):

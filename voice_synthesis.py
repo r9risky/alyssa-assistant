@@ -323,6 +323,7 @@ class _ElevenRealtimeTTS:
             self._connection.send(json.dumps({"text": text, "flush": flush}))
 
     def _receive(self, connection):
+        finished_speaker = None
         try:
             for raw in connection:
                 event = json.loads(raw)
@@ -333,14 +334,26 @@ class _ElevenRealtimeTTS:
                     active._queue_audio(base64.b64decode(event["audio"]))
                 if event.get("isFinal"):
                     active._finish_audio()
+                    finished_speaker = active
+                    with self._lock:
+                        if self._active is active:
+                            self._active = None
         except Exception as exc:
             active = self._active
             if active is not None:
                 active._fail_audio(exc)
+                finished_speaker = active
         finally:
             with self._lock:
+                active = self._active
                 if self._connection is connection:
                     self._connection = None
+                    if active is not None:
+                        self._active = None
+                else:
+                    active = None
+            if active is not None and active is not finished_speaker:
+                active._finish_audio()
 
     def cancel(self, speaker):
         with self._lock:

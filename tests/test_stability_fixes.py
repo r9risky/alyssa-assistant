@@ -217,3 +217,121 @@ def test_pc_ears_mute_while_her_voice_plays_on_the_speakers():
     with patch.object(voice_playback, "_playing", 1):
         assert discord_bot._speaking_on_pc() is True
     assert discord_bot._speaking_on_pc() is False
+
+
+def test_stream_command_reply_returns_barge_in_audio_captured_during_join():
+    """Barge-in audio recorded after speaker.finish() must be returned after _join_listener()."""
+    import time
+    import numpy as np
+
+    captured = np.array([100, -100, 50], dtype=np.int16)
+
+    def fake_barge_in(stop_event, response_done_event, **_kw):
+        # Simulate user finishing their interruption right as the reply stops.
+        response_done_event.wait(timeout=1.0)
+        time.sleep(0.05)
+        return captured
+
+    with (
+        patch.object(main.config, "SPEAK_RESPONSES", True),
+        patch.object(main.config, "ALLOW_INTERRUPTIONS", True),
+        patch.object(main.recorder, "listen_for_barge_in", side_effect=fake_barge_in),
+        patch.object(main.brain, "handle_command", return_value="Hello there."),
+        patch.object(main.voice, "StreamingSpeaker") as speaker_cls,
+        patch.object(main.phone_remote, "log"),
+    ):
+        speaker_cls.return_value.finish.return_value = None
+        reply, interrupt_audio = main._stream_command_reply("hi")
+
+    assert reply == "Hello there."
+    assert interrupt_audio is captured
+
+
+def test_eleven_realtime_start_failure_does_not_leak_thread_or_leave_is_playing_stuck():
+    """If realtime TTS fails before playback starts, _play_pcm must exit and reset _playing."""
+    speaker = voice_playback.StreamingSpeaker.__new__(voice_playback.StreamingSpeaker)
+    speaker.stop_event = threading.Event()
+    speaker.text = "**Hello** there"
+    speaker.clean = lambda t: t.replace("*", "")
+    speaker._playback_started = False
+    speaker._audio_error = None
+    speaker._audio = voice_playback.queue.Queue()
+    speaker._audio_done = threading.Event()
+    speaker._chunks = voice_playback.queue.Queue()
+    speaker._chunks.put(None)
+
+    def real_play_pcm_loop():
+        with voice_playback._counting_playback():
+            while True:
+                item = speaker._next_audio()
+                if item is None:
+                    break
+
+    spoken = []
+    with (
+        patch.object(speaker, "_play_pcm", side_effect=real_play_pcm_loop),
+        patch.object(voice_playback._eleven_realtime_tts, "start", side_effect=RuntimeError("no key")),
+        patch.object(voice_playback, "_speak_one", side_effect=lambda text, *a, **kw: spoken.append(text)),
+    ):
+        speaker._run_eleven_realtime()
+
+    assert voice_playback.is_playing() is False
+    assert spoken == ["Hello there"]
+
+
+def test_eleven_realtime_clean_eof_without_is_final_unblocks_speaker():
+    import voice_synthesis
+
+    tts = voice_synthesis._ElevenRealtimeTTS()
+    finished = threading.Event()
+
+    class DummySpeaker:
+        def _queue_audio(self, chunk):
+            pass
+
+        def _finish_audio(self):
+            finished.set()
+
+        def _fail_audio(self, exc):
+            finished.set()
+
+    class CleanCloseConnection:
+        def __iter__(self):
+            return iter([])  # clean server close without isFinal
+
+    conn = CleanCloseConnection()
+    tts._connection = conn
+    tts._active = DummySpeaker()
+    tts._receive(conn)
+    assert finished.is_set()
+    assert tts._active is None
+    assert tts._connection is None
+
+
+def test_tee_flush_does_not_deadlock_when_logger_writes_back_to_stderr():
+    import io
+    import logging
+    import startup_logging
+
+    orig = io.StringIO()
+    tee = None
+
+    class ReentrantLogger:
+        def log(self, level, msg):
+            # Simulate logging.Handler.handleError() writing to stderr (same _Tee) mid-flush.
+            tee.write("logging handler error\n")
+
+    tee = startup_logging._Tee(orig, ReentrantLogger(), logging.ERROR)
+    tee._buffer = "buffered line"
+
+    done = threading.Event()
+
+    def run():
+        tee.flush()
+        done.set()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    assert done.wait(timeout=2.0), "_Tee.flush() deadlocked when logging wrote back to stderr"
+    assert "logging handler error" in orig.getvalue()
+

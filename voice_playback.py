@@ -435,6 +435,7 @@ class StreamingSpeaker:
     def _run_eleven_realtime(self):
         playback = threading.Thread(target=self._play_pcm, daemon=True)
         playback.start()
+        fallback_exc = None
         try:
             _eleven_realtime_tts.start(self)
             while not self.interrupted:
@@ -447,22 +448,29 @@ class StreamingSpeaker:
             while not self.interrupted and not self._audio_done.wait(0.02):
                 pass
             if self.interrupted:
-                self._finish_audio()
                 _eleven_realtime_tts.cancel(self)
-            playback.join(timeout=2)
             if self._audio_error and not self._playback_started:
                 raise self._audio_error
         except Exception as exc:
+            fallback_exc = exc
+        finally:
+            # Always unblock _play_pcm so it never leaks or leaves is_playing() stuck True.
+            self._finish_audio()
+            playback.join(timeout=2)
+        if fallback_exc is not None:
             if self._playback_started:
                 # Replaying the whole reply from the top made her say it twice.
-                print(f"(realtime TTS failed mid-reply, stopping there: {exc})")
+                print(f"(realtime TTS failed mid-reply, stopping there: {fallback_exc})")
             elif not self.interrupted:
-                print(f"(realtime TTS failed, falling back to file playback: {exc})")
-                _speak_one(
-                    self.text,
-                    self._start_playback,
-                    stop_event=self.stop_event,
-                )
+                print(f"(realtime TTS failed, falling back to file playback: {fallback_exc})")
+                clean = getattr(self, "clean", None)
+                cleaned = clean(self.text) if clean else self.text
+                if cleaned:
+                    _speak_one(
+                        cleaned,
+                        self._start_playback,
+                        stop_event=self.stop_event,
+                    )
 
     def _queue_audio(self, chunk):
         if not self.interrupted:
