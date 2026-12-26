@@ -2,13 +2,14 @@
 
 import json
 import os
+import re
 import sys
 import threading
-from functools import lru_cache
 
 import numpy as np
 
 from config import MEMORY_SETTINGS as config
+import startup_logging
 
 if getattr(sys, "frozen", False):
     _BASE_DIR = os.path.dirname(sys.executable)
@@ -18,19 +19,26 @@ else:
 MEMORY_FILE = os.path.join(_BASE_DIR, "memory.json")
 
 _lock = threading.RLock()
+_embed_lock = threading.Lock()
+_EMBEDDING_MODEL = None
 _MEMORIES_CACHE = None
 _MEMORIES_CACHE_MTIME = None
 
 
-@lru_cache(maxsize=1)
 def _embedding_model():
-    from fastembed import TextEmbedding
+    global _EMBEDDING_MODEL
+    with _embed_lock:
+        if _EMBEDDING_MODEL is None:
+            from fastembed import TextEmbedding
 
-    return TextEmbedding(model_name="BAAI/bge-small-en-v1.5")
+            _EMBEDDING_MODEL = TextEmbedding(model_name="BAAI/bge-small-en-v1.5")
+        return _EMBEDDING_MODEL
 
 
 def _clean_fact(fact: str) -> str:
     """Normalizes whitespace and clamps fact length."""
+    if not isinstance(fact, str):
+        return ""
     limit = max(1, int(getattr(config, "MAX_MEMORY_FACT_CHARACTERS", 400)))
     return " ".join(fact.split())[:limit]
 
@@ -94,7 +102,10 @@ def load_memories() -> list:
         memories = _read_file()
         compacted = _compact(memories)
         if compacted != memories:
-            _write_file(compacted)
+            try:
+                _write_file(compacted)
+            except OSError:
+                pass
 
         _MEMORIES_CACHE = compacted
         _MEMORIES_CACHE_MTIME = os.path.getmtime(MEMORY_FILE) if os.path.exists(MEMORY_FILE) else None
@@ -122,15 +133,34 @@ _FACT_VECTORS = {}  # fact -> embedding; facts rarely change, so each is embedde
 def _fact_vectors(model, memories: list) -> list:
     with _lock:
         missing = [m for m in dict.fromkeys(memories) if m not in _FACT_VECTORS]
-        if missing:
-            _FACT_VECTORS.update(zip(missing, model.passage_embed(missing)))
+    new_vectors = {}
+    if missing:
+        with _embed_lock:
+            new_vectors = dict(zip(missing, model.passage_embed(missing)))
+    with _lock:
+        if new_vectors:
+            _FACT_VECTORS.update(new_vectors)
         for gone in set(_FACT_VECTORS) - set(memories):  # forgotten facts
             del _FACT_VECTORS[gone]
         return [_FACT_VECTORS[m] for m in memories]
 
 
+def _keyword_rank_indices(query: str, memories: list, limit: int) -> list[int]:
+    query_words = {w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 2}
+    if not query_words:
+        return []
+    scored = []
+    for i, fact in enumerate(memories):
+        fact_words = set(re.findall(r"[a-z0-9]+", fact.lower()))
+        overlap = len(query_words & fact_words)
+        if overlap:
+            scored.append((overlap, i))
+    scored.sort(reverse=True)
+    return [i for _score, i in scored[:limit]]
+
+
 def relevant_memories(query: str, limit: int = 20) -> list:
-    """Returns top memories by local embedding similarity."""
+    """Returns top memories by local embedding similarity (with keyword/recency fallback)."""
     if limit <= 0:
         return []
     memories = load_memories()
@@ -140,15 +170,20 @@ def relevant_memories(query: str, limit: int = 20) -> list:
     selected_indices = []
     query = (query or "").strip()
     if query:
-        model = _embedding_model()
-        query_vector = next(model.query_embed(query))
-        scores = np.dot(_fact_vectors(model, memories), query_vector)
-        ranked = sorted(
-            enumerate(scores),
-            key=lambda item: (item[1], item[0]),
-            reverse=True,
-        )
-        selected_indices = [i for i, _score in ranked[:limit]]
+        try:
+            model = _embedding_model()
+            with _embed_lock:
+                query_vector = next(model.query_embed(query))
+            scores = np.dot(_fact_vectors(model, memories), query_vector)
+            ranked = sorted(
+                enumerate(scores),
+                key=lambda item: (item[1], item[0]),
+                reverse=True,
+            )
+            selected_indices = [i for i, _score in ranked[:limit]]
+        except Exception as e:
+            startup_logging.warn_once("memory embeddings", e)
+            selected_indices = _keyword_rank_indices(query, memories, limit)
 
     recent_budget = min(5, limit)
     selected_set = set(selected_indices)
@@ -167,24 +202,32 @@ def relevant_memories(query: str, limit: int = 20) -> list:
 
 def remember(fact: str) -> str:
     """Saves a new fact to memory."""
-    memories = load_memories()
     fact = _clean_fact(fact)
     if not fact:
         return "I couldn't save an empty memory."
-    if fact.casefold() not in {m.casefold() for m in memories}:
-        memories.append(fact)
-        save_memories(memories)
+    with _lock:
+        memories = load_memories()
+        if fact.casefold() not in {m.casefold() for m in memories}:
+            memories.append(fact)
+            save_memories(memories)
     return f"Got it, I'll remember that: {fact}"
 
 
 def forget(fact_snippet: str) -> str:
     """Removes facts matching fact_snippet from memory."""
-    memories = load_memories()
-    matched = [m for m in memories if fact_snippet.lower() in m.lower()]
-    if not matched:
-        return f"I couldn't find a memory matching '{fact_snippet}'."
-    memories = [m for m in memories if m not in matched]
-    save_memories(memories)
+    if not isinstance(fact_snippet, str):
+        return "Tell me what you'd like me to forget."
+    snippet = fact_snippet.strip()
+    if len(snippet) < 2:
+        return "Tell me a bit more specifically what you'd like me to forget."
+    needle = snippet.lower()
+    with _lock:
+        memories = load_memories()
+        matched = [m for m in memories if needle in m.lower()]
+        if not matched:
+            return f"I couldn't find a memory matching '{snippet}'."
+        memories = [m for m in memories if m not in matched]
+        save_memories(memories)
     return f"Forgot: {', '.join(matched)}"
 
 

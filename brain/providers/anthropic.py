@@ -1,5 +1,6 @@
 import base64
 import json
+import threading
 import time
 
 import requests
@@ -12,6 +13,7 @@ from .. import usage as _usage
 from ..tool_registry import TOOLS
 
 _anthropic_tools_cache = None
+_anthropic_tools_lock = threading.Lock()
 
 _ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 
@@ -22,10 +24,13 @@ _ANTHROPIC_VERSION = "2023-06-01"
 def _tools_to_anthropic(tools=None):
     """OpenAI-style tools -> Anthropic (`input_schema`, no function wrapper). Cached."""
     global _anthropic_tools_cache
-    tool_list = TOOLS if tools is None else tools
+    tool_list = list(TOOLS) if tools is None else list(tools)
     key = tuple(t["function"]["name"] for t in tool_list)
-    if _anthropic_tools_cache is None or _anthropic_tools_cache[0] != key:
-        _anthropic_tools_cache = (key, [
+    with _anthropic_tools_lock:
+        cached = _anthropic_tools_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        converted = [
             {
                 "name": t["function"]["name"],
                 "description": t["function"].get("description", ""),
@@ -34,8 +39,9 @@ def _tools_to_anthropic(tools=None):
                 ),
             }
             for t in tool_list
-        ])
-    return _anthropic_tools_cache[1]
+        ]
+        _anthropic_tools_cache = (key, converted)
+        return converted
 
 
 def _messages_to_anthropic(messages):
@@ -74,18 +80,23 @@ def _messages_to_anthropic(messages):
             out.append({"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]})
 
         elif role == "tool":
-            out.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": m.get("id") or "",
-                            "content": str(m.get("content", "")),
-                        }
-                    ],
-                }
-            )
+            result_block = {
+                "type": "tool_result",
+                "tool_use_id": m.get("id") or "",
+                "content": str(m.get("content", "")),
+            }
+            # Anthropic requires all tool_result blocks for a parallel tool_use turn
+            # to be grouped inside a single user message.
+            if (
+                out
+                and out[-1]["role"] == "user"
+                and isinstance(out[-1]["content"], list)
+                and out[-1]["content"]
+                and out[-1]["content"][0].get("type") == "tool_result"
+            ):
+                out[-1]["content"].append(result_block)
+            else:
+                out.append({"role": "user", "content": [result_block]})
 
     return system_text, out
 

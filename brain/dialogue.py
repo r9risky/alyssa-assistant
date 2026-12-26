@@ -840,6 +840,14 @@ def handle_command(
             if validation_error is not None:
                 self_phrased = False  # the model gets to fix its arguments
                 completed_outputs.append(validation_error)
+                error_msg = {
+                    "role": "tool",
+                    "name": name or "unknown_function",
+                    "content": validation_error,
+                }
+                if isinstance(call, dict) and call.get("id"):
+                    error_msg["id"] = call["id"]
+                messages.append(error_msg)
                 continue
 
             step_label = _step_label(name, arguments)

@@ -1,4 +1,5 @@
 import base64
+import threading
 import time
 
 import requests
@@ -12,6 +13,7 @@ import startup_logging
 from ..tool_registry import TOOLS
 
 _gemini_tools_cache = None
+_gemini_tools_lock = threading.Lock()
 
 _GEMINI_URL_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
@@ -47,10 +49,13 @@ def _post_with_thinking_fallback(url, body, **kwargs):
 def _tools_to_gemini_declarations(tools=None):
     """OpenAI-style tools -> Gemini `functionDeclarations`. Cached on `_gemini_tools_cache`."""
     global _gemini_tools_cache
-    tool_list = TOOLS if tools is None else tools
+    tool_list = list(TOOLS) if tools is None else list(tools)
     key = tuple(t["function"]["name"] for t in tool_list)
-    if _gemini_tools_cache is None or _gemini_tools_cache[0] != key:
-        _gemini_tools_cache = (key, [
+    with _gemini_tools_lock:
+        cached = _gemini_tools_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        converted = [
             {
                 "name": t["function"]["name"],
                 "description": t["function"].get("description", ""),
@@ -59,8 +64,9 @@ def _tools_to_gemini_declarations(tools=None):
                 ),
             }
             for t in tool_list
-        ])
-    return _gemini_tools_cache[1]
+        ]
+        _gemini_tools_cache = (key, converted)
+        return converted
 
 
 def _messages_to_gemini(messages):
@@ -102,12 +108,18 @@ def _messages_to_gemini(messages):
             if m.get("id"):
                 # Gemini field is "id", not "call_id" (400s otherwise).
                 function_response["id"] = m["id"]
-            contents.append(
-                {
-                    "role": "user",
-                    "parts": [{"functionResponse": function_response}],
-                }
-            )
+            response_part = {"functionResponse": function_response}
+            # Gemini requires all functionResponse parts for a parallel functionCall turn
+            # to live inside a single user turn (consecutive user turns return HTTP 400).
+            if (
+                contents
+                and contents[-1]["role"] == "user"
+                and contents[-1]["parts"]
+                and "functionResponse" in contents[-1]["parts"][0]
+            ):
+                contents[-1]["parts"].append(response_part)
+            else:
+                contents.append({"role": "user", "parts": [response_part]})
 
     return system_text, contents
 

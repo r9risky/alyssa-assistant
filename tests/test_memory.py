@@ -84,6 +84,40 @@ class TestFileBackedOperations(unittest.TestCase):
         self.assertEqual(results, ["prefers Spotify for music"])
         model.query_embed.assert_called_once_with("put on some songs")
 
+    def test_forget_rejects_empty_blank_single_char_and_non_string(self):
+        memory.remember("prefers Spotify for music")
+        memory.remember("the golden retriever is named Max")
+        before = memory.load_memories()
+
+        for bad in ("", "   ", "a", None, 123):
+            with self.subTest(bad=bad):
+                msg = memory.forget(bad)
+                self.assertIn("forget", msg.lower())
+                self.assertEqual(memory.load_memories(), before)
+
+    def test_remember_rejects_non_string_without_crashing(self):
+        msg = memory.remember(None)
+        self.assertIn("empty", msg.lower())
+        self.assertEqual(memory.load_memories(), [])
+
+    def test_relevant_memories_falls_back_to_keywords_when_embeddings_fail(self):
+        memory.remember("prefers Spotify for music")
+        memory.remember("the golden retriever is named Max")
+
+        with mock.patch.object(memory, "_embedding_model", side_effect=RuntimeError("offline")):
+            results = memory.relevant_memories("spotify music", limit=1)
+
+        self.assertEqual(results, ["prefers Spotify for music"])
+
+    def test_relevant_memories_falls_back_to_recency_when_offline_and_no_keywords(self):
+        memory.remember("older fact")
+        memory.remember("most recent fact")
+
+        with mock.patch.object(memory, "_embedding_model", side_effect=ImportError("no fastembed")):
+            results = memory.relevant_memories("zzzxxyy", limit=1)
+
+        self.assertEqual(results, ["most recent fact"])
+
 
 if __name__ == "__main__":
     unittest.main()

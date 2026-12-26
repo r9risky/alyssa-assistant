@@ -130,6 +130,62 @@ class ToolFilteringTests(unittest.TestCase):
         self.assertEqual(["ran"], calls)
         self.assertEqual("Finished.", reply)
 
+    def test_common_natural_phrases_select_required_tools(self):
+        search = _schema("search_web", "Searches the web for live information.")
+        catalog = [*BASE_TOOLS, search]
+        cases = (
+            ("Search for SpaceX Starship", "search_web"),
+            ("Look up Bitcoin", "search_web"),
+            ("Turn it up", "volume_up"),
+            ("Next one", "media_next_track"),
+            ("Are you okay?", "run_diagnostics"),
+            ("Run ipconfig", "run_command"),
+            ("Turn off the PC", "system_power_action"),
+        )
+        with patch.object(tool_registry, "TOOLS", catalog):
+            for text, expected in cases:
+                with self.subTest(text=text, expected=expected):
+                    self.assertIn(expected, _names(tool_registry.select_tools(text)))
+
+    def test_provider_tool_caches_survive_concurrent_resets(self):
+        import threading
+
+        subset_a = [_schema("calendar_tool", "Calendar")]
+        subset_b = []
+        errors = []
+        stop = threading.Event()
+
+        def invalidator():
+            while not stop.is_set():
+                gemini._gemini_tools_cache = None
+                anthropic._anthropic_tools_cache = None
+
+        def reader():
+            for _ in range(200):
+                try:
+                    g_a = gemini._tools_to_gemini_declarations(subset_a)
+                    g_b = gemini._tools_to_gemini_declarations(subset_b)
+                    a_a = anthropic._tools_to_anthropic(subset_a)
+                    a_b = anthropic._tools_to_anthropic(subset_b)
+                    assert [x["name"] for x in g_a] == ["calendar_tool"]
+                    assert g_b == []
+                    assert [x["name"] for x in a_a] == ["calendar_tool"]
+                    assert a_b == []
+                except Exception as exc:
+                    errors.append(exc)
+                    break
+
+        t_inv = threading.Thread(target=invalidator, daemon=True)
+        readers = [threading.Thread(target=reader) for _ in range(4)]
+        t_inv.start()
+        for r in readers:
+            r.start()
+        for r in readers:
+            r.join(timeout=5)
+        stop.set()
+        t_inv.join(timeout=2)
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()
