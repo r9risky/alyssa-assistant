@@ -88,9 +88,14 @@ TOOL_CAPABILITY_MAP: dict[str, str] = {
     "type_text": "typing_keys",
     "press_keys": "typing_keys",
     "click_screen_element": "screen_clicking",
-    "play_game": "typing_keys",  # sends keys/clicks, but only into the game window
+    "play_game": "screen_clicking",  # takes over mouse & keyboard on a window
     "delete_file": "file_deletion",
     "clean_temp_files": "file_deletion",
+    "empty_recycle_bin": "file_deletion",
+    "edit_text_file": "file_deletion",
+    "append_to_text_file": "file_deletion",
+    "create_text_file": "file_deletion",
+    "undo_last_file_edit": "file_deletion",
     "run_command": "shell_commands",
     "kill_process": "shell_commands",
     "system_power_action": "power_actions",
@@ -122,6 +127,13 @@ def apply_security_preset(preset: str) -> dict[str, bool]:
     config.SECURITY_PERMISSIONS = perms
     config.CONFIRM_BEFORE_ACTIONS = key == "ask_always"
     return perms
+
+
+# If settings.json saved SECURITY_PRESET without an explicit SECURITY_PERMISSIONS dict,
+# config.py sets SECURITY_PERMISSIONS = None so we derive permissions from the saved preset
+# instead of silently falling back to the balanced defaults.
+if getattr(config, "SECURITY_PERMISSIONS", None) is None:
+    config.SECURITY_PERMISSIONS = get_preset_permissions(getattr(config, "SECURITY_PRESET", DEFAULT_PRESET))
 
 
 def infer_capability(tool_name: str | None = None, description: str = "") -> str:
@@ -224,6 +236,9 @@ def _confirm(description: str, force: bool = False) -> bool:
         if decision is None:
             raise VoiceConfirmationRequired
         return bool(decision)
-    answer = input(f'About to: {description}\nProceed? [y/N] ').strip().lower()
+    try:
+        answer = input(f'About to: {description}\nProceed? [y/N] ').strip().lower()
+    except (EOFError, RuntimeError):
+        return False  # no interactive stdin (windowed .exe): fail closed
     return answer == "y"
 

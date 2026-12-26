@@ -496,6 +496,42 @@ def _play_loop(session: _Session) -> None:
 
 # --- Tools ---------------------------------------------------------------------------
 
+# Non-game sensitive applications that play_game must never take over.
+_NON_GAME_WINDOWS = re.compile(
+    r"\b(?:cmd(?:\.exe)?|command prompt|powershell|pwsh|windows terminal|"
+    r"visual studio code|vs\s*code|regedit|registry editor|task manager|taskmgr|"
+    r"file explorer|control panel|settings|google chrome|microsoft edge|firefox|"
+    r"brave|opera|1password|bitwarden|keepass|alyssa)\b",
+    re.IGNORECASE,
+)
+_NON_GAME_PROCESSES = frozenset({
+    "cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe", "wt.exe",
+    "conhost.exe", "explorer.exe", "regedit.exe", "taskmgr.exe", "mmc.exe",
+    "code.exe", "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe",
+    "opera.exe", "1password.exe", "bitwarden.exe", "keepass.exe", "alyssa.exe",
+})
+
+
+def _window_process_name(hwnd: int) -> str:
+    if not _IS_WINDOWS or _user32 is None:
+        return ""
+    try:
+        import psutil
+        owner = wintypes.DWORD()
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value:
+            return (psutil.Process(owner.value).name() or "").lower()
+    except Exception:
+        pass
+    return ""
+
+
+def _is_non_game_target(game: str, title: str = "", process_name: str = "") -> bool:
+    if process_name and process_name.lower() in _NON_GAME_PROCESSES:
+        return True
+    return bool(_NON_GAME_WINDOWS.search(game or "") or _NON_GAME_WINDOWS.search(title or ""))
+
+
 def play_game(game: str = "", goal: str = "", minutes: float = 10, **_ignored) -> str:
     """Start Alyssa playing the named (or detected) game on her own."""
     global _session
@@ -515,6 +551,8 @@ def play_game(game: str = "", goal: str = "", minutes: float = 10, **_ignored) -
             f"I won't play {game} for you: it has anti-cheat or rules against automated input, "
             "and my inputs could get your account banned. I'm happy to coach you instead."
         )
+    if _is_non_game_target(game):
+        return f"I won't take over '{game}' — play_game is only for games, not desktop apps or shells."
 
     with _lock:
         if _session and not _session.stop.is_set():
@@ -526,8 +564,11 @@ def play_game(game: str = "", goal: str = "", minutes: float = 10, **_ignored) -
     hwnd, title = window
     if _BLOCKED_GAMES.search(title):
         return f"I won't play that one: '{title}' looks like a game with anti-cheat, and it could get you banned."
+    proc_name = _window_process_name(hwnd)
+    if _is_non_game_target(game, title, proc_name):
+        return f"I won't take over '{title}' — play_game is only for games, not desktop apps or shells."
 
-    if not _confirm(f"take over the keyboard and mouse to play {game}"):
+    if not _confirm(f"take over the keyboard and mouse on window '{title}' to play {game}", force=True):
         return "Okay, I'll keep my hands off."
 
     genre_match = detect_game_from_title_or_process(game) or detect_game_from_title_or_process(title)

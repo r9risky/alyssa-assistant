@@ -1107,6 +1107,23 @@ class AssistantTabMixin:
         last = getattr(self, "_last_assistant_values", None)
         changed = values if last is None else {k: v for k, v in values.items() if last.get(k) != v}
         updates = self._gather_assistant_updates(changed)
+        if "SECURITY_PRESET" in changed:
+            import actions
+
+            preset_key = actions.normalize_preset(changed["SECURITY_PRESET"])
+            preset_perms = actions.get_preset_permissions(preset_key)
+            preset_confirm = preset_key == "ask_always"
+            updates["SECURITY_PRESET"] = preset_key
+            updates["SECURITY_PERMISSIONS"] = preset_perms
+            updates["CONFIRM_BEFORE_ACTIONS"] = preset_confirm
+            values["SECURITY_PRESET"] = preset_key
+            values["CONFIRM_BEFORE_ACTIONS"] = preset_confirm
+            changed["SECURITY_PRESET"] = preset_key
+            changed["CONFIRM_BEFORE_ACTIONS"] = preset_confirm
+            if hasattr(self, "confirm_check"):
+                self.confirm_check.blockSignals(True)
+                self.confirm_check.setChecked(preset_confirm)
+                self.confirm_check.blockSignals(False)
         if updates:
             try:
                 user_settings.save(updates)

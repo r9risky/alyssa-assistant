@@ -137,3 +137,46 @@ def test_settings_apply_saves_only_what_changed(app):
         config.QUIET_MODE, config.WEATHER_UNITS = original
         dialog.close()
         companion.close()
+
+
+def test_careful_security_preset_persists_permissions_across_restart(app, tmp_path):
+    from actions import confirmation
+
+    with patch.object(widgets, "save_overlay_settings"), \
+            patch.object(overlay.ConfigDialog, "_queue_assistant_apply"):
+        companion = overlay.CompanionWindow(dict(overlay.DEFAULT_OVERLAY_SETTINGS), overlay.Bridge())
+        dialog = overlay.ConfigDialog(companion)
+    orig = (config.SECURITY_PRESET, dict(config.SECURITY_PERMISSIONS), config.CONFIRM_BEFORE_ACTIONS)
+    try:
+        idx = dialog.security_preset_combo.findData("careful")
+        dialog.security_preset_combo.setCurrentIndex(idx)
+        settings_path = tmp_path / "settings.json"
+        with patch.object(user_settings, "SETTINGS_FILE", str(settings_path)):
+            dialog._apply_assistant_live()
+        saved = json.loads(settings_path.read_text(encoding="utf-8"))
+        assert saved["SECURITY_PRESET"] == "careful"
+        assert saved["SECURITY_PERMISSIONS"]["open_apps_urls"] is False
+        assert saved["SECURITY_PERMISSIONS"]["typing_keys"] is False
+        assert saved["CONFIRM_BEFORE_ACTIONS"] is False
+
+        # Also verify legacy settings.json with only SECURITY_PRESET="careful" derives careful perms.
+        legacy_path = tmp_path / "legacy_settings.json"
+        legacy_path.write_text(json.dumps({"SECURITY_PRESET": "careful"}), encoding="utf-8")
+        ns = {
+            "SECURITY_PRESET": "balanced",
+            "SECURITY_PERMISSIONS": confirmation.get_preset_permissions("balanced"),
+            "CONFIRM_BEFORE_ACTIONS": False,
+        }
+        applied = user_settings.apply(ns, str(legacy_path))
+        assert "SECURITY_PRESET" in applied and "SECURITY_PERMISSIONS" not in applied
+        ns["SECURITY_PERMISSIONS"] = None
+        with patch.object(config, "SECURITY_PRESET", ns["SECURITY_PRESET"]), \
+                patch.object(config, "SECURITY_PERMISSIONS", ns["SECURITY_PERMISSIONS"]), \
+                patch.object(config, "CONFIRM_BEFORE_ACTIONS", False):
+            assert confirmation.requires_confirmation("open_app") is True
+            assert confirmation.requires_confirmation("media_play_pause") is False
+    finally:
+        config.SECURITY_PRESET, config.SECURITY_PERMISSIONS, config.CONFIRM_BEFORE_ACTIONS = orig
+        dialog.close()
+        companion.close()
+
