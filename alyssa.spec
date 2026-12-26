@@ -66,10 +66,28 @@ hiddenimports = [
     "wake_word",
     "brain.persona",
     "plugin_sandbox",
+    "plugin_permissions",
+    "plugin_gallery",
+    "phone_remote",
+    "fondness",
+    "discord_bot",
+    "sources",
     "brain.prompts",
     "brain.quick_replies",
     "brain.tool_replies",
     "brain.usage",
+    # Loaded dynamically via importlib (actions/desktop.py) or only inside plugins/ (datas),
+    # so PyInstaller's static graph from main.py misses them unless listed explicitly.
+    "pyautogui",
+    "bs4",
+    "soupsieve",
+    "cv2",
+    "google.auth.transport.requests",
+    "google.oauth2.credentials",
+    "google_auth_oauthlib",
+    "google_auth_oauthlib.flow",
+    "googleapiclient",
+    "googleapiclient.discovery",
 ]
 
 # Kokoro offline voice: its config.json and espeak-ng's DLL + phoneme data.
@@ -94,6 +112,9 @@ excludes = [
     "scipy",
     "IPython",
     "unittest",
+    "pytest",
+    "_pytest",
+    "py",
 ]
 
 a = Analysis(

@@ -58,6 +58,21 @@ _TRIM_GLOBS = (
 OLD_UPDATER_LIMIT_BYTES = 500 * 1024 * 1024
 
 
+_COPY_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
+
+
+def bundled_source_files(root_dir: Path = ROOT_DIR) -> list[str]:
+    """Top-level runtime modules and data files shipped in the release bundle.
+
+    Computing the .py list from the repo root prevents new core modules (like
+    plugin_permissions.py or phone_remote.py) from silently falling out of the
+    release archive and breaking source-based in-app updates.
+    """
+    py_files = sorted(p.name for p in root_dir.glob("*.py") if p.is_file())
+    extras = ["color_themes.json", "requirements.txt"]
+    return [*py_files, *(name for name in extras if (root_dir / name).is_file())]
+
+
 def _trim_bundle():
     removed = 0
     for pattern in _TRIM_GLOBS:
@@ -65,6 +80,15 @@ def _trim_bundle():
             if path.is_file():
                 removed += path.stat().st_size
                 path.unlink()
+    # Strip pytest/build bytecode caches copied in via PyInstaller datas or folders.
+    for cache_dir in sorted(OUTPUT_FOLDER.rglob("__pycache__")):
+        if cache_dir.is_dir():
+            removed += sum(f.stat().st_size for f in cache_dir.rglob("*") if f.is_file())
+            shutil.rmtree(cache_dir, ignore_errors=True)
+    for pyc in OUTPUT_FOLDER.rglob("*.pyc"):
+        if pyc.is_file():
+            removed += pyc.stat().st_size
+            pyc.unlink()
     total = sum(f.stat().st_size for f in OUTPUT_FOLDER.rglob("*") if f.is_file())
     print(f"[build] Trimmed {removed / 1e6:.0f} MB; bundle is {total / 1e6:.0f} MB")
     if total > OLD_UPDATER_LIMIT_BYTES:
@@ -91,40 +115,18 @@ def post_process_bundle():
     # Copy external plugins folder if not already populated
     plugins_target = OUTPUT_FOLDER / "plugins"
     if not plugins_target.is_dir():
-        shutil.copytree(ROOT_DIR / "plugins", plugins_target)
+        shutil.copytree(ROOT_DIR / "plugins", plugins_target, ignore=_COPY_IGNORE)
 
     # Copy assets folder next to executable
     assets_target = OUTPUT_FOLDER / "assets"
     if not assets_target.is_dir():
-        shutil.copytree(ROOT_DIR / "assets", assets_target)
+        shutil.copytree(ROOT_DIR / "assets", assets_target, ignore=_COPY_IGNORE)
 
     # Copy core application files into the distribution bundle so that:
     # 1. Existing older Alyssa installations (v1.5.0/v1.5.1/v1.5.2) can extract and
     #    verify the release (their updater specifically checks for main.py & overlay)
     # 2. Source-based environments can also update from this same release package
-    source_files = [
-        "main.py",
-        "updater.py",
-        "memory.py",
-        "nameutil.py",
-        "credential_store.py",
-        "user_settings.py",
-        "plugin_loader.py",
-        "recorder.py",
-        "transcribe.py",
-        "voice.py",
-        "voice_dsp.py",
-        "voice_playback.py",
-        "voice_synthesis.py",
-        "wake_word.py",
-        "call_ears.py",
-        "hotkeys.py",
-        "startup_logging.py",
-        "telemetry.py",
-        "color_themes.json",
-        "requirements.txt",
-    ]
-    for filename in source_files:
+    for filename in bundled_source_files():
         src = ROOT_DIR / filename
         dst = OUTPUT_FOLDER / filename
         if src.is_file() and not dst.is_file():
@@ -134,7 +136,7 @@ def post_process_bundle():
         src = ROOT_DIR / dirname
         dst = OUTPUT_FOLDER / dirname
         if src.is_dir() and not dst.is_dir():
-            shutil.copytree(src, dst)
+            shutil.copytree(src, dst, ignore=_COPY_IGNORE)
 
     _trim_bundle()
 

@@ -83,3 +83,77 @@ def test_build_bundles_whisper_vad_model():
 def test_local_whisper_finds_its_vad_model_from_source():
     import transcribe
     assert transcribe._WHISPER_VAD_AVAILABLE
+
+
+def test_spec_bundles_dynamic_and_plugin_only_dependencies():
+    import ast
+
+    spec_path = Path(__file__).resolve().parents[1] / "alyssa.spec"
+    tree = ast.parse(spec_path.read_text(encoding="utf-8"))
+    values = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id in ("hiddenimports", "excludes"):
+                    values[target.id] = set(ast.literal_eval(node.value))
+
+    required_hidden = {
+        "pyautogui",
+        "bs4",
+        "cv2",
+        "googleapiclient",
+        "googleapiclient.discovery",
+        "google_auth_oauthlib",
+        "google_auth_oauthlib.flow",
+        "google.auth.transport.requests",
+        "google.oauth2.credentials",
+    }
+    assert required_hidden <= values["hiddenimports"]
+    assert "pytest" in values["excludes"]
+
+
+def test_bundle_includes_every_top_level_runtime_module():
+    repo_root = Path(__file__).resolve().parents[1]
+    expected_py = {p.name for p in repo_root.glob("*.py") if p.is_file()}
+    bundled = set(build_exe.bundled_source_files(repo_root))
+    assert expected_py <= bundled
+    for required in (
+        "plugin_permissions.py",
+        "plugin_sandbox.py",
+        "plugin_gallery.py",
+        "phone_remote.py",
+        "fondness.py",
+        "discord_bot.py",
+        "sources.py",
+    ):
+        assert required in bundled
+
+
+def test_post_process_bundle_packages_all_core_modules_without_pycache(tmp_path):
+    import zipfile
+
+    dist_dir = tmp_path / "dist"
+    output_folder = dist_dir / "Alyssa"
+    (output_folder / "_internal" / "plugins" / "__pycache__").mkdir(parents=True)
+    (output_folder / "Alyssa.exe").write_bytes(b"exe")
+    (output_folder / "_internal" / "plugins" / "__pycache__" / "stale.cpython-311.pyc").write_bytes(b"pyc")
+
+    with patch.object(build_exe, "DIST_DIR", dist_dir), patch.object(build_exe, "OUTPUT_FOLDER", output_folder):
+        build_exe.post_process_bundle()
+
+    zip_path = dist_dir / "Alyssa-Windows-x64.zip"
+    assert zip_path.is_file()
+    with zipfile.ZipFile(zip_path) as zf:
+        names = set(zf.namelist())
+    assert not any("__pycache__" in n or n.endswith(".pyc") for n in names)
+    for mod in (
+        "Alyssa/plugin_permissions.py",
+        "Alyssa/plugin_sandbox.py",
+        "Alyssa/plugin_gallery.py",
+        "Alyssa/phone_remote.py",
+        "Alyssa/fondness.py",
+        "Alyssa/discord_bot.py",
+        "Alyssa/sources.py",
+    ):
+        assert mod in names
+
