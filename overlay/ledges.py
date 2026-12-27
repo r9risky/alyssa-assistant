@@ -21,8 +21,9 @@ def get_window_ledges(exclude_hwnds: set[int] | None = None) -> list[dict]:
 
     if os.name == "nt" and hasattr(ctypes, "windll") and getattr(ctypes, "windll", None) is not None:
         try:
-            user32 = ctypes.windll.user32
-            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            import win32_utils
+
+            user32 = win32_utils.configure_user32(ctypes.windll.user32)
 
             def _enum_cb(hwnd, _lparam):
                 if int(hwnd) in exclude:
@@ -45,7 +46,7 @@ def get_window_ledges(exclude_hwnds: set[int] | None = None) -> list[dict]:
                     )
                 return True
 
-            user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+            user32.EnumWindows(win32_utils.WNDENUMPROC(_enum_cb), 0)
         except Exception:
             pass
 

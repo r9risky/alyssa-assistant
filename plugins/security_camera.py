@@ -41,21 +41,26 @@ _stop_event = None
 _motion_detected_at = None   # last motion time; cleared after alert
 _last_alert_at = 0
 _camera_error = None
+_latest_frame = None
 
 
 def _capture_loop(stop_event: threading.Event):
-    global _motion_detected_at, _camera_error
+    global _motion_detected_at, _camera_error, _latest_frame
     cap = cv2.VideoCapture(CAMERA_SOURCE)
     if not cap.isOpened():
-        _camera_error = f"Couldn't open camera source {CAMERA_SOURCE!r}."
+        with _lock:
+            _camera_error = f"Couldn't open camera source {CAMERA_SOURCE!r}."
+        cap.release()
         return
     try:
         prev_gray = None
         while not stop_event.is_set():
             ok, frame = cap.read()
             if not ok:
-                time.sleep(0.5)
+                stop_event.wait(0.5)
                 continue
+            with _lock:
+                _latest_frame = frame.copy() if hasattr(frame, "copy") else frame
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             gray = cv2.GaussianBlur(gray, (21, 21), 0)
 
@@ -68,13 +73,15 @@ def _capture_loop(stop_event: threading.Event):
                         _motion_detected_at = time.time()
 
             prev_gray = gray
-            time.sleep(0.3)  # ~3fps is plenty for motion detection, keeps CPU low
+            stop_event.wait(0.3)  # ~3fps is plenty for motion detection, keeps CPU low
     finally:
         cap.release()
+        with _lock:
+            _latest_frame = None
 
 
 def enable_security_camera() -> str:
-    global _armed, _thread, _stop_event, _camera_error, _motion_detected_at
+    global _armed, _thread, _stop_event, _camera_error, _motion_detected_at, _latest_frame
     if cv2 is None:
         return _CV2_MISSING_MSG
     with _lock:
@@ -82,27 +89,41 @@ def enable_security_camera() -> str:
             return "The security camera is already on."
         _camera_error = None
         _motion_detected_at = None
+        _latest_frame = None
         _stop_event = threading.Event()
         _thread = threading.Thread(target=_capture_loop, args=(_stop_event,), daemon=True)
         _thread.start()
         _armed = True
     time.sleep(1.0)  # give it a moment to report an open failure
-    if _camera_error:
-        with _lock:
+    with _lock:
+        err = _camera_error
+        if err:
             _armed = False
-        return _camera_error
+            return err
     return "Security camera is on - I'll let you know if I see motion."
 
 
 def disable_security_camera() -> str:
-    global _armed
+    global _armed, _thread, _stop_event, _latest_frame
     with _lock:
         if not _armed:
             return "The security camera is already off."
-        if _stop_event:
-            _stop_event.set()
+        stop_event = _stop_event
+        thread = _thread
+        _stop_event = None
+        _thread = None
         _armed = False
+        _latest_frame = None
+    if stop_event is not None:
+        stop_event.set()
+    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=2.0)
     return "Security camera is off."
+
+
+def on_unload() -> None:
+    """Release the webcam and capture thread before plugin reload/shutdown."""
+    disable_security_camera()
 
 
 def camera_status() -> str:
@@ -114,21 +135,26 @@ def capture_camera_snapshot() -> str:
     """Save one still to Pictures (same as take_screenshot). Works armed or not."""
     if cv2 is None:
         return _CV2_MISSING_MSG
-    cap = cv2.VideoCapture(CAMERA_SOURCE)
-    try:
-        if not cap.isOpened():
-            return f"Couldn't open camera source {CAMERA_SOURCE!r}."
-        ok, frame = cap.read()
-        if not ok:
-            return "Couldn't capture a frame from the camera."
-        pictures_dir = os.path.join(os.path.expanduser("~"), "Pictures")
-        os.makedirs(pictures_dir, exist_ok=True)
-        filename = f"alyssa_camera_{time.strftime('%Y%m%d_%H%M%S')}.png"
-        path = os.path.join(pictures_dir, filename)
-        cv2.imwrite(path, frame)
-        return f"Saved a snapshot to your Pictures folder as {filename}."
-    finally:
-        cap.release()
+    frame = None
+    with _lock:
+        if _armed and _latest_frame is not None:
+            frame = _latest_frame.copy() if hasattr(_latest_frame, "copy") else _latest_frame
+    if frame is None:
+        cap = cv2.VideoCapture(CAMERA_SOURCE)
+        try:
+            if not cap.isOpened():
+                return f"Couldn't open camera source {CAMERA_SOURCE!r}."
+            ok, frame = cap.read()
+            if not ok:
+                return "Couldn't capture a frame from the camera."
+        finally:
+            cap.release()
+    pictures_dir = os.path.join(os.path.expanduser("~"), "Pictures")
+    os.makedirs(pictures_dir, exist_ok=True)
+    filename = f"alyssa_camera_{time.strftime('%Y%m%d_%H%M%S')}.png"
+    path = os.path.join(pictures_dir, filename)
+    cv2.imwrite(path, frame)
+    return f"Saved a snapshot to your Pictures folder as {filename}."
 
 
 def check_watch():

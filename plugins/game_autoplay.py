@@ -93,17 +93,18 @@ _spoken_queue: list[str] = []
 # --- Windows input & capture ---------------------------------------------------------
 
 _IS_WINDOWS = sys.platform == "win32"
+_user32 = None
 if _IS_WINDOWS:
     import ctypes
     from ctypes import wintypes
+    import win32_utils
 
-    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _user32 = win32_utils.configure_user32(ctypes.WinDLL("user32", use_last_error=True))
     try:
         _user32.SetProcessDPIAware()  # window rects in real pixels, matching ImageGrab
     except Exception:
         pass
 
-    _user32.GetForegroundWindow.restype = wintypes.HWND  # default c_int would truncate 64-bit handles
     _ULONG_PTR = ctypes.c_size_t
 
     class _KEYBDINPUT(ctypes.Structure):
@@ -149,7 +150,7 @@ def _vk_for(key: str) -> int | None:
 
 def _send(*inputs) -> None:
     arr = (_INPUT * len(inputs))(*inputs)
-    _user32.SendInput(len(inputs), arr, ctypes.sizeof(_INPUT))
+    _user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT))
 
 
 def _key_event(vk: int, up: bool):
@@ -164,8 +165,10 @@ def _mouse_event(flags: int, dx: int = 0, dy: int = 0):
 
 def _press(vks: list[int], hold: float) -> None:
     _send(*[_key_event(vk, False) for vk in vks])
-    time.sleep(max(0.03, hold))
-    _send(*[_key_event(vk, True) for vk in reversed(vks)])
+    try:
+        time.sleep(max(0.03, hold))
+    finally:
+        _send(*[_key_event(vk, True) for vk in reversed(vks)])
 
 
 def _move_to(x: int, y: int) -> None:
@@ -177,18 +180,22 @@ def _click(x: int, y: int, right: bool = False) -> None:
     time.sleep(0.03)
     down, up = (0x0008, 0x0010) if right else (0x0002, 0x0004)
     _send(_mouse_event(down))
-    time.sleep(0.05)
-    _send(_mouse_event(up))
+    try:
+        time.sleep(0.05)
+    finally:
+        _send(_mouse_event(up))
 
 
 def _drag(x1: int, y1: int, x2: int, y2: int) -> None:
     _move_to(x1, y1)
     time.sleep(0.05)
     _send(_mouse_event(0x0002))
-    for i in range(1, 9):  # glide so drag-and-drop UIs register the motion
-        _move_to(x1 + (x2 - x1) * i // 8, y1 + (y2 - y1) * i // 8)
-        time.sleep(0.02)
-    _send(_mouse_event(0x0004))
+    try:
+        for i in range(1, 9):  # glide so drag-and-drop UIs register the motion
+            _move_to(x1 + (x2 - x1) * i // 8, y1 + (y2 - y1) * i // 8)
+            time.sleep(0.02)
+    finally:
+        _send(_mouse_event(0x0004))
 
 
 def _look(dx: int, dy: int) -> None:
@@ -215,7 +222,7 @@ def _find_window(name: str, pid: int | None) -> tuple[int, str] | None:
     found: list[tuple[int, str]] = []
     needle = (name or "").strip().lower()
 
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    @win32_utils.WNDENUMPROC
     def _each(hwnd, _lparam):
         if not _user32.IsWindowVisible(hwnd):
             return True
@@ -584,8 +591,11 @@ def play_game(game: str = "", goal: str = "", minutes: float = 10, **_ignored) -
         _session = session
     _focus(hwnd)
     _hud("Taking the controls. Press F8 to stop me.", mood="happy", game=game)
-    threading.Thread(target=_play_loop, args=(session,), daemon=True, name="game-autoplay").start()
-    threading.Thread(target=_watch_stop_key, args=(session,), daemon=True, name="game-autoplay-f8").start()
+    play_thread = threading.Thread(target=_play_loop, args=(session,), daemon=True, name="game-autoplay")
+    stop_thread = threading.Thread(target=_watch_stop_key, args=(session,), daemon=True, name="game-autoplay-f8")
+    session.threads = (play_thread, stop_thread)
+    play_thread.start()
+    stop_thread.start()
 
     warning = ""
     if genre in _FAST_GENRES:
@@ -608,6 +618,19 @@ def stop_playing_game(**_ignored) -> str:
     session.end_reason = "you asked me to stop"
     session.stop.set()
     return f"Okay, I stopped playing {session.game}. Controls are all yours."
+
+
+def on_unload() -> None:
+    """Stop any active autoplay session and wait briefly for its threads before plugin reload."""
+    with _lock:
+        session = _session
+    if session is None:
+        return
+    session.end_reason = "plugin reloaded"
+    session.stop.set()
+    for t in getattr(session, "threads", ()):
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
 
 
 def game_autoplay_status(**_ignored) -> str:
