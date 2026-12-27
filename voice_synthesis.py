@@ -268,19 +268,28 @@ class _ElevenRealtimeTTS:
 
     def __init__(self):
         self._connection = None
+        self._config_key = None
         self._lock = threading.Lock()
         self._active = None
 
     def _ensure_connected(self):
-        if self._connection is not None:
-            return
         api_key = getattr(config, "ELEVENLABS_API_KEY", "")
         voice_id = getattr(config, "ELEVENLABS_VOICE_ID", "")
+        model_id = getattr(config, "ELEVENLABS_MODEL", "eleven_flash_v2_5")
+        desired_key = (api_key, voice_id, model_id)
+        if self._connection is not None:
+            if self._config_key == desired_key:
+                return
+            stale, self._connection, self._config_key = self._connection, None, None
+            try:
+                stale.close()
+            except Exception:
+                pass
         if not api_key or not voice_id or websocket_connect is None:
             raise RuntimeError("ElevenLabs realtime TTS is not configured")
         query = urlencode(
             {
-                "model_id": getattr(config, "ELEVENLABS_MODEL", "eleven_flash_v2_5"),
+                "model_id": model_id,
                 "output_format": "pcm_24000",
             }
         )
@@ -306,6 +315,7 @@ class _ElevenRealtimeTTS:
             )
         )
         self._connection = connection
+        self._config_key = desired_key
         threading.Thread(target=self._receive, args=(connection,), daemon=True).start()
 
     def start(self, speaker):

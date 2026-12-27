@@ -189,123 +189,170 @@ def _already_spoken(streamed_text: str, reply: str) -> bool:
     return norm(streamed_text).endswith(norm(reply))
 
 
+_watcher_queue: "queue.Queue[str]" = queue.Queue(maxsize=32)
+_assistant_loop_active = False
+
+
+def _enqueue_watcher_announcement(text: str, bridge=None) -> None:
+    """Queue a proactive announcement for run_assistant_loop so it never opens a
+    second mic stream concurrently with record_command(); falls back to speak()
+    if the assistant loop isn't running (e.g. unit tests)."""
+    if not text:
+        return
+    if not _assistant_loop_active:
+        speak(text, bridge)
+        return
+    try:
+        _watcher_queue.put_nowait(text)
+    except queue.Full:
+        try:
+            _watcher_queue.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            _watcher_queue.put_nowait(text)
+        except queue.Full:
+            pass
+
+
+def _drain_watcher_announcements(bridge=None):
+    """Speak any queued watcher alerts between mic turns; returns barge-in audio if interrupted."""
+    while True:
+        try:
+            alert = _watcher_queue.get_nowait()
+        except queue.Empty:
+            return None
+        barge_in = speak(alert, bridge)
+        if barge_in is not None:
+            return barge_in
+
+
 def _stream_command_reply(command: str, bridge=None, text_queue=None):
     """Overlap model generation, clause synthesis, playback, and barge-in."""
-    with _speak_lock:
-        turn_started = time.time()
-        stop_event = threading.Event()
-        response_done_event = threading.Event()
-        interrupt_result = {"audio": None}
-        streamed_parts = []
-        pending_emitted = False
-        last_ui_emit = 0.0
+    turn_started = time.time()
+    stop_event = threading.Event()
+    response_done_event = threading.Event()
+    interrupt_result = {"audio": None}
+    streamed_parts = []
+    pending_emitted = False
+    last_ui_emit = 0.0
+    speak_lock_held = False
 
-        def listen():
-            interrupt_result["audio"] = recorder.listen_for_barge_in(
-                stop_event, response_done_event, text_queue=text_queue
-            )
+    def _acquire_speak_lock():
+        nonlocal speak_lock_held
+        if not speak_lock_held:
+            _speak_lock.acquire()
+            speak_lock_held = True
 
-        def on_playback_start():
-            telemetry.log(
-                f"[timing] speech-end-to-first-audio: "
-                f"{time.time() - turn_started:.2f}s"
+    def listen():
+        interrupt_result["audio"] = recorder.listen_for_barge_in(
+            stop_event, response_done_event, text_queue=text_queue
+        )
+
+    def on_playback_start():
+        telemetry.log(
+            f"[timing] speech-end-to-first-audio: "
+            f"{time.time() - turn_started:.2f}s"
+        )
+        if bridge is not None:
+            bridge.talk_start_signal.emit()
+
+    speaker = voice.StreamingSpeaker(
+        on_playback_start=on_playback_start,
+        on_playback_end=(bridge.talk_end_signal.emit if bridge else None),
+        stop_event=stop_event,
+        clean=_clean_reply_for_speech,
+        on_chunk_start=(bridge.spoken_signal.emit if bridge else None),
+    )
+    listener_thread = threading.Thread(target=listen, daemon=True)
+    listener_thread.start()
+    speaker_finished = False
+    sources.clear()
+    phone_remote.log("you", command)
+    steps = []
+
+    def on_step(label, state):
+        if bridge is None:
+            return
+        if state == "running":
+            steps.append([label, state])
+        elif steps:
+            steps[-1][1] = state
+        bridge.steps_signal.emit([tuple(step) for step in steps])
+
+    def show_and_feed(delta):
+        nonlocal pending_emitted, last_ui_emit
+        if not delta or stop_event.is_set():
+            return
+        streamed_parts.append(delta)
+        _acquire_speak_lock()
+        speaker.feed(delta)
+        if bridge is None:
+            return
+        if not pending_emitted:
+            bridge.reply_pending_signal.emit()
+            pending_emitted = True
+        now = time.time()
+        if re.search(r"[.!?,;:]\s*$", delta) or now - last_ui_emit >= 0.1:
+            bridge.speak_signal.emit(_clean_reply_for_speech("".join(streamed_parts)))
+            last_ui_emit = now
+
+    def on_partial_reply(text):
+        text = _clean_reply_for_speech(text)
+        if not text or stop_event.is_set():
+            return
+        show_and_feed(text + " ")
+
+    reply = ""
+    try:
+        reply = brain.handle_command(
+            command,
+            on_partial_reply=on_partial_reply,
+            on_text_delta=show_and_feed,
+            cancel_event=stop_event,
+            on_step=on_step,
+        )
+        streamed_text = _clean_reply_for_speech("".join(streamed_parts))
+        clean_reply = _clean_reply_for_speech(reply)
+        if (
+            clean_reply
+            and not _already_spoken(streamed_text, clean_reply)
+            and not stop_event.is_set()
+        ):
+            show_and_feed(clean_reply)
+        speaker.finish()
+        speaker_finished = True
+        visible_reply = clean_reply or streamed_text
+        found = sources.take() if visible_reply else []
+        phone_remote.log("alyssa", visible_reply, sources=found)
+        if visible_reply:
+            print(
+                startup_logging.format_content_log(
+                    "assistant response received",
+                    visible_reply,
+                    full_text=f"{config.ASSISTANT_NAME}: {visible_reply}",
+                )
             )
             if bridge is not None:
-                bridge.talk_start_signal.emit()
-
-        speaker = voice.StreamingSpeaker(
-            on_playback_start=on_playback_start,
-            on_playback_end=(bridge.talk_end_signal.emit if bridge else None),
-            stop_event=stop_event,
-            clean=_clean_reply_for_speech,
-            on_chunk_start=(bridge.spoken_signal.emit if bridge else None),
-        )
-        listener_thread = threading.Thread(target=listen, daemon=True)
-        listener_thread.start()
-        speaker_finished = False
-        sources.clear()
-        phone_remote.log("you", command)
-        steps = []
-
-        def on_step(label, state):
-            if bridge is None:
-                return
-            if state == "running":
-                steps.append([label, state])
-            elif steps:
-                steps[-1][1] = state
-            bridge.steps_signal.emit([tuple(step) for step in steps])
-
-        def show_and_feed(delta):
-            nonlocal pending_emitted, last_ui_emit
-            if not delta or stop_event.is_set():
-                return
-            streamed_parts.append(delta)
-            speaker.feed(delta)
-            if bridge is None:
-                return
-            if not pending_emitted:
-                bridge.reply_pending_signal.emit()
-                pending_emitted = True
-            now = time.time()
-            if re.search(r"[.!?,;:]\s*$", delta) or now - last_ui_emit >= 0.1:
-                bridge.speak_signal.emit(_clean_reply_for_speech("".join(streamed_parts)))
-                last_ui_emit = now
-
-        def on_partial_reply(text):
-            text = _clean_reply_for_speech(text)
-            if not text or stop_event.is_set():
-                return
-            show_and_feed(text + " ")
-
-        reply = ""
-        try:
-            reply = brain.handle_command(
-                command,
-                on_partial_reply=on_partial_reply,
-                on_text_delta=show_and_feed,
-                cancel_event=stop_event,
-                on_step=on_step,
-            )
-            streamed_text = _clean_reply_for_speech("".join(streamed_parts))
-            clean_reply = _clean_reply_for_speech(reply)
-            if (
-                clean_reply
-                and not _already_spoken(streamed_text, clean_reply)
-                and not stop_event.is_set()
-            ):
-                show_and_feed(clean_reply)
+                bridge.speak_signal.emit(visible_reply)
+                if found:
+                    bridge.sources_signal.emit(found)
+    finally:
+        if steps:
+            bridge.steps_signal.emit([])  # the steps only show while she works
+        if not speaker_finished:
+            stop_event.set()
             speaker.finish()
-            speaker_finished = True
-            visible_reply = clean_reply or streamed_text
-            found = sources.take() if visible_reply else []
-            phone_remote.log("alyssa", visible_reply, sources=found)
-            if visible_reply:
-                print(
-                    startup_logging.format_content_log(
-                        "assistant response received",
-                        visible_reply,
-                        full_text=f"{config.ASSISTANT_NAME}: {visible_reply}",
-                    )
-                )
-                if bridge is not None:
-                    bridge.speak_signal.emit(visible_reply)
-                    if found:
-                        bridge.sources_signal.emit(found)
-        finally:
-            if steps:
-                bridge.steps_signal.emit([])  # the steps only show while she works
-            if not speaker_finished:
-                stop_event.set()
-                speaker.finish()
-            response_done_event.set()
-            _join_listener(listener_thread, stop_event)
-        return reply, interrupt_result["audio"]
+        if speak_lock_held:
+            _speak_lock.release()
+        response_done_event.set()
+        _join_listener(listener_thread, stop_event)
+    return reply, interrupt_result["audio"]
 
 
 def run_watcher_loop(bridge=None):
     """Background thread parallel to run_assistant_loop. Periodically runs
-    each plugin's check_watch() and speaks non-empty results unprompted.
+    each plugin's check_watch() and queues non-empty results to speak between turns.
 
     Plugins own de-duplication; this loop just calls on each interval.
     Reloads are picked up each pass (see plugin_loader.get_watchers)."""
@@ -346,7 +393,7 @@ def run_watcher_loop(bridge=None):
                         "proactive_alert", {"message": alert}
                     )
                     if announce:
-                        speak(announce, bridge)
+                        _enqueue_watcher_announcement(announce, bridge)
                 except Exception as e:
                     print(f"[watcher] Couldn't announce '{w['name']}' alert: {e}")
         time.sleep(max(0.5, min(soonest, 5.0)))
@@ -637,7 +684,10 @@ def run_assistant_loop(bridge=None):
         pending_interrupt_audio = None
 
     hang_dump = _open_hang_dump()
-    while True:
+    global _assistant_loop_active
+    _assistant_loop_active = True
+    try:
+      while True:
         if hang_dump is not None:
             # Each pass re-arms it: only a loop stuck for minutes writes every thread's stack.
             faulthandler.dump_traceback_later(_HANG_DUMP_SECONDS, file=hang_dump)
@@ -649,6 +699,11 @@ def run_assistant_loop(bridge=None):
                     typed_text = text_queue.get_nowait()
                 except queue.Empty:
                     pass
+
+            if typed_text is None and pending_interrupt_audio is None:
+                barge_in = _drain_watcher_announcements(bridge)
+                if barge_in is not None:
+                    pending_interrupt_audio = barge_in
 
             was_interruption = False
             if typed_text is None and pending_interrupt_audio is not None:
@@ -788,10 +843,74 @@ def run_assistant_loop(bridge=None):
             traceback.print_exc()
             print("Recovering and going back to listening...")
             time.sleep(1)  # brief backoff so a persistent failure doesn't spin
+    finally:
+        _assistant_loop_active = False
+
+
+_single_instance_handle = None
+
+
+def acquire_single_instance_lock(name: str = "AlyssaAssistantSingleInstance"):
+    """Acquire an OS-level lock so double-launching Alyssa exits cleanly instead of running twice."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.CreateMutexW(None, False, f"Local\\{name}")
+        if not handle:
+            return None
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(handle)
+            return None
+        return ("win32", kernel32, handle)
+    import fcntl
+    import tempfile
+
+    lock_path = os.path.join(tempfile.gettempdir(), f"{name}.lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return ("posix", fd, lock_path)
+
+
+def release_single_instance_lock(handle) -> None:
+    if not handle:
+        return
+    kind = handle[0]
+    try:
+        if kind == "win32":
+            _kind, kernel32, mutex = handle
+            kernel32.CloseHandle(mutex)
+        elif kind == "posix":
+            import fcntl
+
+            _kind, fd, _path = handle
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+    except Exception:
+        pass
 
 
 def main():
+    global _single_instance_handle
     print("Entering Alyssa application startup.")
+    if os.environ.get("ALYSSA_ALLOW_MULTIPLE_INSTANCES", "").strip() != "1":
+        _single_instance_handle = acquire_single_instance_lock()
+        if _single_instance_handle is None:
+            print("Alyssa is already running. Exiting duplicate instance.")
+            return
+        import atexit
+        atexit.register(release_single_instance_lock, _single_instance_handle)
     gui_enabled = getattr(config, "ENABLE_COMPANION_GUI", True)
 
     if gui_enabled:

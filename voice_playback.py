@@ -4,6 +4,7 @@ import contextlib
 import os
 import queue
 import re
+import sys
 import threading
 import time
 
@@ -165,7 +166,7 @@ def _init_mixer_locked():
 def reinit_mixer():
     """Reopen pygame mixer on the current AUDIO_OUTPUT_DEVICE (Settings live change)."""
     global _mixer_ready
-    with _mixer_lock:
+    with _play_lock, _mixer_lock:
         if _mixer_ready:
             try:
                 pygame.mixer.quit()
@@ -173,6 +174,47 @@ def reinit_mixer():
                 pass
         _init_mixer_locked()
         _mixer_ready = True
+    for mod_name in ("voice_dsp", "wake_word"):
+        mod = sys.modules.get(mod_name)
+        inv = getattr(mod, "invalidate_sound_cache", None)
+        if callable(inv):
+            try:
+                inv()
+            except Exception:
+                pass
+
+
+def _track_portaudio():
+    try:
+        import recorder
+
+        return recorder.track_portaudio_stream()
+    except Exception:
+        return contextlib.nullcontext()
+
+
+def _resample_pcm16(pcm_bytes: bytes, src_rate: int, dst_rate: int, channels: int) -> bytes:
+    """Resample interleaved int16 PCM cleanly per channel without mutating caller buffers."""
+    if not pcm_bytes or src_rate == dst_rate or src_rate <= 0 or dst_rate <= 0:
+        return pcm_bytes
+    import numpy as np
+
+    raw_arr = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
+    ch = max(1, int(channels))
+    if ch > 1:
+        usable = len(raw_arr) - (len(raw_arr) % ch)
+        if usable <= 0:
+            return b""
+        frames = raw_arr[:usable].reshape(-1, ch)
+        target_len = max(1, int(round(len(frames) * dst_rate / float(src_rate))))
+        src_x = np.arange(len(frames), dtype=np.float32)
+        dst_x = np.linspace(0, max(0, len(frames) - 1), target_len, dtype=np.float32)
+        cols = [np.interp(dst_x, src_x, frames[:, c]) for c in range(ch)]
+        return np.clip(np.column_stack(cols), -32768, 32767).astype(np.int16).tobytes()
+    target_len = max(1, int(round(len(raw_arr) * dst_rate / float(src_rate))))
+    src_x = np.arange(len(raw_arr), dtype=np.float32)
+    dst_x = np.linspace(0, max(0, len(raw_arr) - 1), target_len, dtype=np.float32)
+    return np.clip(np.interp(dst_x, src_x, raw_arr), -32768, 32767).astype(np.int16).tobytes()
 
 
 def _smooth_speech_text(text: str) -> str:
@@ -543,62 +585,63 @@ class StreamingSpeaker:
                 except Exception as e:
                     startup_logging.warn_once("virtual mic write", e)
 
-        try:
-            while not self.interrupted:
-                chunk = self._next_audio()
-                if chunk is _NO_AUDIO_YET:
-                    continue
-                if chunk is None:
-                    if buffered:
-                        if stream is None:
-                            stream = sd.RawOutputStream(
-                                samplerate=24000,
-                                channels=1,
-                                dtype="int16",
-                                blocksize=buffer_bytes // 2,
-                                latency="low",
-                                device=_configured_output_device(),
-                            )
-                            stream.start()
-                            vmic_stream = _open_vmic()
-                            self._start_playback()
+        with _track_portaudio():
+            try:
+                while not self.interrupted:
+                    chunk = self._next_audio()
+                    if chunk is _NO_AUDIO_YET:
+                        continue
+                    if chunk is None:
+                        if buffered:
+                            if stream is None:
+                                stream = sd.RawOutputStream(
+                                    samplerate=24000,
+                                    channels=1,
+                                    dtype="int16",
+                                    blocksize=buffer_bytes // 2,
+                                    latency="low",
+                                    device=_configured_output_device(),
+                                )
+                                stream.start()
+                                vmic_stream = _open_vmic()
+                                self._start_playback()
+                            raw_data = bytes(buffered)
+                            stream.write(raw_data)
+                            _write_vmic(raw_data)
+                        return
+                    buffered.extend(chunk)
+                    if stream is None and len(buffered) >= buffer_bytes:
+                        stream = sd.RawOutputStream(
+                            samplerate=24000,
+                            channels=1,
+                            dtype="int16",
+                            blocksize=buffer_bytes // 2,
+                            latency="low",
+                            device=_configured_output_device(),
+                        )
+                        stream.start()
+                        vmic_stream = _open_vmic()
+                        self._start_playback()
+                    if stream is not None and buffered:
                         raw_data = bytes(buffered)
                         stream.write(raw_data)
                         _write_vmic(raw_data)
-                    return
-                buffered.extend(chunk)
-                if stream is None and len(buffered) >= buffer_bytes:
-                    stream = sd.RawOutputStream(
-                        samplerate=24000,
-                        channels=1,
-                        dtype="int16",
-                        blocksize=buffer_bytes // 2,
-                        latency="low",
-                        device=_configured_output_device(),
-                    )
-                    stream.start()
-                    vmic_stream = _open_vmic()
-                    self._start_playback()
-                if stream is not None and buffered:
-                    raw_data = bytes(buffered)
-                    stream.write(raw_data)
-                    _write_vmic(raw_data)
-                    buffered.clear()
-        except Exception as exc:
-            self._audio_error = exc
-            self._audio_done.set()
-        finally:
-            if stream is not None:
-                try:
-                    stream.abort() if self.interrupted else stream.stop()
-                finally:
-                    stream.close()
-            if vmic_stream is not None:
-                try:
-                    vmic_stream.abort() if self.interrupted else vmic_stream.stop()
-                finally:
-                    vmic_stream.close()
-            self._audio_done.set()
+                        buffered.clear()
+            except Exception as exc:
+                self._audio_error = exc
+                self._audio_done.set()
+            finally:
+                if stream is not None:
+                    try:
+                        stream.abort() if self.interrupted else stream.stop()
+                    finally:
+                        stream.close()
+                if vmic_stream is not None:
+                    try:
+                        vmic_stream.abort() if self.interrupted else vmic_stream.stop()
+                    finally:
+                        vmic_stream.close()
+                self._audio_done.set()
 
     def _play_pcm_to_discord(self):
         """Streamed (ElevenLabs realtime) audio, sent to the Discord voice channel."""
@@ -725,76 +768,70 @@ def _play_file_to_virtual_mic(path: str, stop_event=None):
             return
 
         vmic_vol = float(getattr(config, "CALL_VIRTUAL_MIC_VOLUME", 1.0))
-        target_sr = sr
+        base_pcm = pcm_bytes
+        base_sr = sr
+        target_sr = base_sr
         if sd is not None:
             try:
                 dev_info = sd.query_devices(vmic_device, "output")
                 native_sr = int(dev_info.get("default_samplerate", 0) or 0)
-                if native_sr > 0 and native_sr != sr:
+                if native_sr > 0 and native_sr != base_sr:
                     target_sr = native_sr
             except Exception:
-                target_sr = sr
+                target_sr = base_sr
 
-        if target_sr != sr and pcm_bytes:
-            import numpy as np
-            raw_arr = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
-            if ch > 1:
-                raw_arr = raw_arr.reshape(-1, ch)
-                target_len = int(round(len(raw_arr) * target_sr / float(sr)))
-                cols = []
-                for c in range(ch):
-                    idx = np.linspace(0, len(raw_arr) - 1, target_len, dtype=np.float32)
-                    cols.append(np.interp(idx, np.arange(len(raw_arr), dtype=np.float32), raw_arr[:, c]))
-                pcm_bytes = np.column_stack(cols).astype(np.int16).tobytes()
-            else:
-                target_len = int(round(len(raw_arr) * target_sr / float(sr)))
-                idx = np.linspace(0, len(raw_arr) - 1, target_len, dtype=np.float32)
-                pcm_bytes = np.interp(idx, np.arange(len(raw_arr), dtype=np.float32), raw_arr).astype(np.int16).tobytes()
-            sr = target_sr
+        candidate_rates = []
+        for r in (target_sr, base_sr, 48000, 44100):
+            if r > 0 and r not in candidate_rates:
+                candidate_rates.append(r)
 
-        vmic_stream = None
-        for try_rate in (sr, 48000, 44100):
-            try:
-                if try_rate != sr and pcm_bytes:
-                    import numpy as np
-                    raw_arr = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
-                    target_len = int(round(len(raw_arr) * try_rate / float(sr)))
-                    idx = np.linspace(0, len(raw_arr) - 1, target_len, dtype=np.float32)
-                    pcm_bytes = np.interp(idx, np.arange(len(raw_arr), dtype=np.float32), raw_arr).astype(np.int16).tobytes()
-                    sr = try_rate
-                vmic_stream = sd.RawOutputStream(
-                    samplerate=sr,
-                    channels=ch,
-                    dtype="int16",
-                    device=vmic_device,
-                )
-                vmic_stream.start()
-                break
-            except Exception:
-                vmic_stream = None
-
-        if vmic_stream is None:
-            return
-
-        try:
-            chunk_size = sr * ch * 2 // 10  # ~100ms
-            offset = 0
-            while not (stop_event and stop_event.is_set()) and offset < len(pcm_bytes):
-                data = pcm_bytes[offset : offset + chunk_size]
-                offset += chunk_size
-                if not data:
+        with _track_portaudio():
+            vmic_stream = None
+            chosen_sr = base_sr
+            chosen_pcm = base_pcm
+            for try_rate in candidate_rates:
+                try:
+                    resampled = _resample_pcm16(base_pcm, base_sr, try_rate, ch)
+                    vmic_stream = sd.RawOutputStream(
+                        samplerate=try_rate,
+                        channels=ch,
+                        dtype="int16",
+                        device=vmic_device,
+                    )
+                    vmic_stream.start()
+                    chosen_sr = try_rate
+                    chosen_pcm = resampled
                     break
-                if abs(vmic_vol - 1.0) < 0.02:
-                    vmic_stream.write(data)
-                else:
-                    import numpy as np
-                    arr = (np.frombuffer(data, dtype=np.int16).astype(np.float32) * vmic_vol)
-                    vmic_stream.write(np.clip(arr, -32768, 32767).astype(np.int16).tobytes())
-        finally:
+                except Exception:
+                    if vmic_stream is not None:
+                        try:
+                            vmic_stream.close()
+                        except Exception:
+                            pass
+                    vmic_stream = None
+
+            if vmic_stream is None:
+                return
+
             try:
-                vmic_stream.stop()
+                chunk_size = chosen_sr * ch * 2 // 10  # ~100ms
+                offset = 0
+                while not (stop_event and stop_event.is_set()) and offset < len(chosen_pcm):
+                    data = chosen_pcm[offset : offset + chunk_size]
+                    offset += chunk_size
+                    if not data:
+                        break
+                    if abs(vmic_vol - 1.0) < 0.02:
+                        vmic_stream.write(data)
+                    else:
+                        import numpy as np
+                        arr = (np.frombuffer(data, dtype=np.int16).astype(np.float32) * vmic_vol)
+                        vmic_stream.write(np.clip(arr, -32768, 32767).astype(np.int16).tobytes())
             finally:
-                vmic_stream.close()
+                try:
+                    vmic_stream.stop()
+                finally:
+                    vmic_stream.close()
     except Exception as e:
         startup_logging.warn_once("virtual mic", e)
 
