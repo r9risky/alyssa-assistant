@@ -29,7 +29,7 @@ RELEASE_REPOSITORY = "alyssa-assistant"
 LATEST_RELEASE_URL = (
     f"https://api.github.com/repos/{RELEASE_OWNER}/{RELEASE_REPOSITORY}/releases/latest"
 )
-CURRENT_VERSION = "v1.15.6"
+CURRENT_VERSION = "v1.15.7"
 TRANSACTION_DIR = ".alyssa-update-transaction"
 COMMITTED_TRANSACTION_DIR = ".alyssa-update-committed"
 RESTART_HELPER = "apply_update.bat"
@@ -46,6 +46,7 @@ PRESERVED_FILES = {
     "color_themes.json",
     "credentials.json",
     "fondness.json",
+    "husk_token.json",
     "memory.json",
     "overlay_config.json",
     "phone_remote.json",
@@ -56,13 +57,19 @@ PRESERVED_FILES = {
     "token.json",
 }
 PRESERVED_DIRS = {".git", ".venv", "__pycache__", "build", "dist", "file_backups", "models"}
-SECRET_CONFIG_FIELDS = frozenset(
-    {
-        "GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
-        "CUSTOM_API_KEY", "ELEVENLABS_API_KEY", "SPOTIFY_CLIENT_ID",
-        "SPOTIFY_CLIENT_SECRET", "YOUTUBE_API_KEY",
-    }
-)
+try:
+    import credential_store as _credential_store
+
+    SECRET_CONFIG_FIELDS = frozenset(_credential_store.SECRET_ENV_VARS.keys())
+except Exception:
+    SECRET_CONFIG_FIELDS = frozenset(
+        {
+            "GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+            "CUSTOM_API_KEY", "ELEVENLABS_API_KEY", "GROQ_API_KEY",
+            "SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET", "YOUTUBE_API_KEY",
+            "DISCORD_BOT_TOKEN",
+        }
+    )
 
 
 MANIFEST_FILE = ".alyssa-manifest.json"
@@ -230,11 +237,16 @@ def _render_release_notes_inline(text: str) -> str:
         lambda match: protect(f"<code>{match.group(1)}</code>"),
         rendered,
     )
+    def _render_link(match: re.Match) -> str:
+        label = match.group(1)
+        href = match.group(2).strip()
+        if re.match(r"^https?://", href, re.IGNORECASE):
+            return protect(f'<a href="{href}">{label}</a>')
+        return protect(label)
+
     rendered = re.sub(
         r"\[([^\]\n]+)\]\(([^)\n]+)\)",
-        lambda match: protect(
-            f'<a href="{match.group(2)}">{match.group(1)}</a>'
-        ),
+        _render_link,
         rendered,
     )
     rendered = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", rendered)
@@ -740,6 +752,7 @@ def _safe_extract(archive_path: Path, destination: Path) -> Path:
             raise RuntimeError("The release archive expanded size is unexpectedly large.")
 
         extracted_files = set()
+        total_written = 0
         for info in entries:
             path = PurePosixPath(info.filename)
             if (
@@ -769,7 +782,14 @@ def _safe_extract(archive_path: Path, destination: Path) -> Path:
                 raise RuntimeError("The release archive contains an unsafe path.")
             target.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(info) as source, target.open("wb") as output:
-                shutil.copyfileobj(source, output)
+                while True:
+                    chunk = source.read(64 * 1024)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > MAX_EXTRACTED_BYTES:
+                        raise RuntimeError("The release archive expanded size is unexpectedly large.")
+                    output.write(chunk)
 
     if len(roots) == 1:
         candidate = destination / next(iter(roots))
@@ -1026,9 +1046,21 @@ def _prepare_update_transaction(
     return transaction_root
 
 
+_BAT_UNSAFE_CHARS = set('"&|<>^!\r\n')
+
+
 def _bat_path(relative_name: str) -> str:
-    # %-escaped so cmd doesn't expand it; paths come from the release journal.
+    # %-escaped so cmd doesn't expand it; reject batch metacharacters from the release journal.
+    if not isinstance(relative_name, str) or any(ch in _BAT_UNSAFE_CHARS for ch in relative_name):
+        raise RuntimeError("The update journal contains an unsafe path.")
     return "%INSTALL_ROOT%\\" + relative_name.replace("/", "\\").replace("%", "%%")
+
+
+def _safe_bat_version(version: object) -> str:
+    text = str(version or "").strip()
+    if any(ch in _BAT_UNSAFE_CHARS or ch == "%" for ch in text):
+        raise RuntimeError("The update version string is invalid.")
+    return text
 
 
 def _write_restart_helper(install_root: Path, state: dict[str, object]) -> Path:
@@ -1037,6 +1069,7 @@ def _write_restart_helper(install_root: Path, state: dict[str, object]) -> Path:
     It retries locked files, undoes everything if a copy still fails, and leaves
     a marker either way so the next launch knows what happened.
     """
+    safe_version = _safe_bat_version(state.get("version", ""))
     deletes, created = [], []
     for change in state["changes"]:
         if not isinstance(change, dict):
@@ -1058,7 +1091,7 @@ def _write_restart_helper(install_root: Path, state: dict[str, object]) -> Path:
         f"set \"TXN=%INSTALL_ROOT%\\{TRANSACTION_DIR}\"\r\n"
         "if not exist \"%INSTALL_ROOT%\\logs\" mkdir \"%INSTALL_ROOT%\\logs\" >nul 2>&1\r\n"
         "set \"HELPER_LOG=%INSTALL_ROOT%\\logs\\update.log\"\r\n"
-        f"echo [%DATE% %TIME%] Applying Alyssa {state.get('version', '')}>>\"%HELPER_LOG%\"\r\n"
+        f"echo [%DATE% %TIME%] Applying Alyssa {safe_version}>>\"%HELPER_LOG%\"\r\n"
         "set /a WAITED=0\r\n"
         # Flat loop: cmd can't goto a label inside ( ). ping sleeps where timeout
         # can't (no console in a detached process). Force-close it after ~60 s.
@@ -1505,7 +1538,12 @@ def uninstall(install_root: str | os.PathLike[str]) -> None:
             "For a source checkout, delete its folder yourself."
         )
     _check_install_root(root)
-    uninstall_cleanup()
+    has_uninstaller = next(iter(sorted(root.glob("unins*.exe"))), None) is not None
+    if not has_uninstaller:
+        # Portable install: no unins000.exe prompt to cancel, so clear external state now.
+        # Installer-based installs run `Alyssa.exe --uninstall-cleanup` from [UninstallRun]
+        # only after the user confirms the uninstall dialog.
+        uninstall_cleanup()
 
     fd, script = tempfile.mkstemp(prefix="alyssa-uninstall-", suffix=".bat")
     with os.fdopen(fd, "w", encoding="utf-8") as handle:

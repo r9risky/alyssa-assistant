@@ -32,7 +32,11 @@ _lock = threading.Lock()
 _log: list[dict] = []
 _next_id = 1
 _server: ThreadingHTTPServer | None = None
+_server_port: int | None = None
 _bridge = None
+_cached_token: str | None = None
+_cached_token_file: str | None = None
+_cached_token_mtime: float | None = None
 
 
 def log(who: str, text: str, sources=None) -> None:
@@ -57,20 +61,31 @@ def messages_after(after: int) -> list[dict]:
 
 def token(regenerate: bool = False) -> str:
     """The secret that the phone link carries; made once and kept in phone_remote.json."""
-    if not regenerate:
-        try:
-            with open(TOKEN_FILE, "r", encoding="utf-8") as f:
-                saved = str(json.load(f).get("token", ""))
-            if len(saved) >= 20:
-                return saved
-        except (OSError, ValueError, AttributeError):
-            pass
-    fresh = secrets.token_urlsafe(18)
-    tmp = TOKEN_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"token": fresh}, f)
-    os.replace(tmp, TOKEN_FILE)
-    return fresh
+    global _cached_token, _cached_token_file, _cached_token_mtime
+    with _lock:
+        if not regenerate:
+            try:
+                mtime = os.path.getmtime(TOKEN_FILE)
+                if _cached_token and _cached_token_file == TOKEN_FILE and _cached_token_mtime == mtime:
+                    return _cached_token
+                with open(TOKEN_FILE, "r", encoding="utf-8") as f:
+                    saved = str(json.load(f).get("token", ""))
+                if len(saved) >= 20:
+                    _cached_token = saved
+                    _cached_token_file = TOKEN_FILE
+                    _cached_token_mtime = mtime
+                    return saved
+            except (OSError, ValueError, AttributeError):
+                pass
+        fresh = secrets.token_urlsafe(18)
+        tmp = TOKEN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"token": fresh}, f)
+        os.replace(tmp, TOKEN_FILE)
+        _cached_token = fresh
+        _cached_token_file = TOKEN_FILE
+        _cached_token_mtime = os.path.getmtime(TOKEN_FILE)
+        return fresh
 
 
 def lan_ip() -> str:
@@ -114,6 +129,7 @@ def _quick_action(name: str) -> str:
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = "AlyssaRemote"
+    timeout = 5.0
 
     def log_message(self, *args):  # keep the console quiet
         pass
@@ -155,9 +171,12 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._allowed(self.headers.get("X-Token", "")):
             return self._json(403, {"error": "forbidden"})
         try:
-            length = min(int(self.headers.get("Content-Length", "0")), 4096)
-            body = json.loads(self.rfile.read(length) or b"{}")
+            length = max(0, min(int(self.headers.get("Content-Length", "0")), 4096))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            body = json.loads(raw or b"{}")
         except (ValueError, OSError):
+            return self._json(400, {"error": "bad request"})
+        if not isinstance(body, dict):
             return self._json(400, {"error": "bad request"})
         if self.path == "/api/say":
             text = " ".join(str(body.get("text", "")).split())[:MAX_TEXT]
@@ -176,28 +195,32 @@ class _Handler(BaseHTTPRequestHandler):
 
 def start(bridge=None) -> str | None:
     """Start serving if enabled. Returns an error message, or None when running/disabled."""
-    global _server, _bridge
+    global _server, _server_port, _bridge
     _bridge = bridge if bridge is not None else _bridge
     if not getattr(config, "PHONE_REMOTE_ENABLED", False):
         stop()
         return None
+    target_port = port()
     if _server is not None:
-        return None
+        if _server_port == target_port:
+            return None
+        stop()
     try:
-        server = ThreadingHTTPServer(("0.0.0.0", port()), _Handler)
+        server = ThreadingHTTPServer(("0.0.0.0", target_port), _Handler)
     except OSError as e:
-        return f"Phone remote couldn't use port {port()}: {e}"
+        return f"Phone remote couldn't use port {target_port}: {e}"
     server.daemon_threads = True
     _server = server
+    _server_port = target_port
     threading.Thread(target=server.serve_forever, daemon=True, name="phone-remote").start()
-    print(f"[phone remote] Listening on port {port()} (local network only).")
+    print(f"[phone remote] Listening on port {target_port} (local network only).")
     return None
 
 
 def stop() -> None:
-    global _server
+    global _server, _server_port
     if _server is not None:
-        server, _server = _server, None
+        server, _server, _server_port = _server, None, None
         server.shutdown()
         server.server_close()
 
@@ -231,6 +254,7 @@ form button{background:var(--accent)}
 <form id="f"><input id="i" placeholder="Message Alyssa" maxlength="500" autocomplete="off"><button>Send</button></form>
 <script>
 const T=new URLSearchParams(location.search).get("t")||"";let last=0;
+if(T&&history.replaceState){try{history.replaceState(null,"",location.pathname)}catch(e){}}
 const H={"X-Token":T,"Content-Type":"application/json"};
 const log=document.getElementById("log"),st=document.getElementById("st");
 function add(m){const d=document.createElement("div");d.className="m "+(m.who==="you"?"you":"");

@@ -16,6 +16,8 @@ from .confirmation import _confirm
 
 def read_clipboard() -> str:
     """Reads and returns the current clipboard text content."""
+    if not _confirm("read the clipboard"):
+        return "Cancelled by user."
     try:
         content = pyperclip.paste()
     except Exception as e:
@@ -58,6 +60,8 @@ def take_screenshot() -> str:
 def describe_screen(question: str = "") -> str:
     """Describe screen or answer `question` (OLLAMA_VISION_MODEL / GEMINI_MODEL).
     In-memory screenshot only — never writes to disk."""
+    if not _confirm("look at the screen"):
+        return "Cancelled by user."
     result = bridges.describe_screen(question)
     if result and not str(result).startswith("Couldn't"):
         try:

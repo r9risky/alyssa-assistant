@@ -32,9 +32,8 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Name: "startup"; Description: "Start Alyssa when I sign in to Windows"; GroupDescription: "Startup:"; Flags: unchecked
 
 [Files]
-; onlyifdoesntexist: reinstalling over an existing copy keeps her settings.
-Source: "..\dist\Alyssa\config.py"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
-Source: "..\dist\Alyssa\*"; Excludes: "config.py"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; User settings live in settings.json; refresh config.py defaults on reinstall.
+Source: "..\dist\Alyssa\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\Alyssa"; Filename: "{app}\Alyssa.exe"; WorkingDir: "{app}"

@@ -99,6 +99,10 @@ TOOL_CAPABILITY_MAP: dict[str, str] = {
     "run_command": "shell_commands",
     "kill_process": "shell_commands",
     "system_power_action": "power_actions",
+    "search_files": "plugins",
+    "enable_security_camera": "plugins",
+    "capture_camera_snapshot": "plugins",
+    "husk_code_companion": "plugins",
 }
 
 

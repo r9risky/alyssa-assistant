@@ -68,11 +68,16 @@ def format_text(routines: dict) -> str:
 
 def _call(tool: str, **kwargs) -> str:
     import actions
+    from actions.confirmation import VoiceConfirmationRequired
 
     func = actions.FUNCTIONS.get(tool)
     if func is None:
         return f"couldn't {tool.replace('_', ' ')} (that tool isn't available)"
-    return str(func(**kwargs)).strip()
+    try:
+        with actions.tool_confirmation_context(tool, kwargs):
+            return str(func(**kwargs)).strip()
+    except VoiceConfirmationRequired:
+        return f"needs confirmation to {tool.replace('_', ' ')}"
 
 
 def run_step(step: str) -> str:

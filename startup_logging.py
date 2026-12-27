@@ -23,25 +23,37 @@ def warn_once(where: str, exc: BaseException) -> None:
     print(f"[warn] {where}: {type(exc).__name__}: {redact_sensitive_text(str(exc))}")
 
 FULL_CONTENT_LOG_ENV = "ALYSSA_LOG_FULL_CONTENT"
-_SECRET_CONFIG_FIELDS = (
-    "GEMINI_API_KEY",
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "CUSTOM_API_KEY",
-    "ELEVENLABS_API_KEY",
-    "SPOTIFY_CLIENT_ID",
-    "SPOTIFY_CLIENT_SECRET",
-    "YOUTUBE_API_KEY",
-)
-_SECRET_ENV_VARS = (
-    "GEMINI_API_KEY",
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "CUSTOM_LLM_API_KEY",
-    "SPOTIFY_CLIENT_ID",
-    "SPOTIFY_CLIENT_SECRET",
-    "YOUTUBE_API_KEY",
-)
+try:
+    import credential_store as _credential_store
+
+    _SECRET_CONFIG_FIELDS = tuple(_credential_store.SECRET_ENV_VARS.keys())
+    _SECRET_ENV_VARS = tuple(
+        sorted({v for v in _credential_store.SECRET_ENV_VARS.values() if v})
+    )
+except Exception:
+    _SECRET_CONFIG_FIELDS = (
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "CUSTOM_API_KEY",
+        "ELEVENLABS_API_KEY",
+        "GROQ_API_KEY",
+        "SPOTIFY_CLIENT_ID",
+        "SPOTIFY_CLIENT_SECRET",
+        "YOUTUBE_API_KEY",
+        "DISCORD_BOT_TOKEN",
+    )
+    _SECRET_ENV_VARS = (
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "CUSTOM_LLM_API_KEY",
+        "GROQ_API_KEY",
+        "SPOTIFY_CLIENT_ID",
+        "SPOTIFY_CLIENT_SECRET",
+        "YOUTUBE_API_KEY",
+        "DISCORD_BOT_TOKEN",
+    )
 _LABELED_SECRET_RE = re.compile(
     # (?<!-): "time-to-first-token: 1.08s" is a timing, not a secret
     r"(?i)((?<!-)\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|"
@@ -52,8 +64,9 @@ _SIGNED_URL_RE = re.compile(
     r"(?i)([?&](?:x-amz-signature|signature|sig|token|access_token)=)([^&\s]+)"
 )
 _KEY_SHAPE_RE = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{16,}|"
+    r"\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9]{16,}|"
     r"gh[pousr]_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
+    r"[MN][A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}|"
     r"(?:token|tok|key)_[A-Za-z0-9_-]{8,})\b"
 )
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")

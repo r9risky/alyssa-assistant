@@ -37,6 +37,13 @@ def system_power_action(action: str, confirmed: bool = False) -> str:
             return "VOICE_CONFIRMATION_REQUIRED"
         if not decision:
             return "Cancelled by user."
+    elif action == "lock" and not confirmed:
+        if (
+            getattr(config, "CONFIRM_BEFORE_ACTIONS", False)
+            or confirmation.normalize_preset(getattr(config, "SECURITY_PRESET", None)) == "ask_always"
+        ):
+            if not confirmation._confirm("lock the computer"):
+                return "Cancelled by user."
 
     try:
         if action == "lock":
@@ -120,6 +127,9 @@ def search_files(query: str, location: str = "", search_contents: bool = False) 
     root = os.path.expanduser(location) if location else os.path.expanduser("~")
     if not os.path.isdir(root):
         return f"'{root}' isn't a folder I can search."
+
+    if not confirmation._confirm(f"search files for '{query}' in {root}"):
+        return "Cancelled by user."
 
     query_lower = query.lower()
     skip_dirs = {
