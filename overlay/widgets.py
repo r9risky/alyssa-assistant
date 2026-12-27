@@ -53,6 +53,35 @@ class Bridge(QObject):
         self.text_queue = queue.Queue()
 
 
+try:
+    from shiboken6 import isValid as _shiboken_is_valid
+except ImportError:  # pragma: no cover
+    _shiboken_is_valid = None
+
+
+def is_qt_object_valid(obj) -> bool:
+    """Return True if obj is non-None and (if a QObject) its C++ object has not been deleted."""
+    if obj is None:
+        return False
+    if _shiboken_is_valid is not None and isinstance(obj, QObject):
+        try:
+            return bool(_shiboken_is_valid(obj))
+        except Exception:
+            return False
+    return True
+
+
+def safe_emit(owner, signal, *args) -> bool:
+    """Emit a Qt signal only if its owning QObject is still alive (guards WA_DeleteOnClose threads)."""
+    if not is_qt_object_valid(owner):
+        return False
+    try:
+        signal.emit(*args)
+        return True
+    except RuntimeError:
+        return False
+
+
 _ACTIVE_COMPANION_WINDOW = None
 
 
@@ -62,8 +91,14 @@ def get_active_companion():
     Off the GUI thread (tools run on the assistant worker) this returns a
     GuiThreadProxy, so `companion.set_mood(...)` or `companion.bubble.show_message(...)`
     is safe even if the caller forgets run_on_gui_thread."""
+    global _ACTIVE_COMPANION_WINDOW
     window = _ACTIVE_COMPANION_WINDOW
-    if window is None or _on_gui_thread():
+    if window is None:
+        return None
+    if not is_qt_object_valid(window):
+        _ACTIVE_COMPANION_WINDOW = None
+        return None
+    if _on_gui_thread():
         return window
     return GuiThreadProxy(window)
 
@@ -557,4 +592,10 @@ class CompanionWindow(
         if interval and not self._sleeping:
             if now - self._last_wander_time >= interval:
                 self.wander_step()
+
+    def closeEvent(self, event):
+        global _ACTIVE_COMPANION_WINDOW
+        if _ACTIVE_COMPANION_WINDOW is self:
+            _ACTIVE_COMPANION_WINDOW = None
+        super().closeEvent(event)
 

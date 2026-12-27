@@ -155,12 +155,21 @@ class _BrainPage(QWizardPage):
 
         def work():
             ok, message, _models = _verify_gemini_key(key)
-            from .widgets import run_on_gui_thread
-            run_on_gui_thread(lambda: self._key_checked(key, ok, message))
+            from .widgets import is_qt_object_valid, run_on_gui_thread
+
+            def _deliver():
+                if is_qt_object_valid(self):
+                    self._key_checked(key, ok, message)
+
+            run_on_gui_thread(_deliver)
 
         threading.Thread(target=work, daemon=True).start()
 
     def _key_checked(self, key: str, ok: bool, message: str):
+        from .widgets import is_qt_object_valid
+
+        if not is_qt_object_valid(self):
+            return
         self.check.setEnabled(True)
         if key != self.key.text().strip():
             return  # edited while checking
@@ -209,10 +218,13 @@ class _MicPage(QWizardPage):
 
     def initializePage(self):
         self._restart_meter()
-        self._timer.start(50)
 
     def cleanupPage(self):
         self.stop_meter()
+
+    def validatePage(self) -> bool:
+        self.stop_meter()
+        return super().validatePage()
 
     def _restart_meter(self):
         self.stop_meter()
@@ -231,12 +243,16 @@ class _MicPage(QWizardPage):
             )
             self._stream.start()
             self.status.setText("")
+            self._timer.start(50)
         except Exception as e:
             self._stream = None
             self.status.setText(f"Couldn't open that microphone ({e}). Try another one.")
 
     def stop_meter(self):
-        self._timer.stop()
+        from .widgets import is_qt_object_valid
+
+        if is_qt_object_valid(self._timer):
+            self._timer.stop()
         if self._stream is not None:
             try:
                 self._stream.close()
@@ -244,6 +260,8 @@ class _MicPage(QWizardPage):
                 pass
             self._stream = None
         self._level = 0.0
+        if is_qt_object_valid(self.meter):
+            self.meter.setValue(0)
 
 
 class _VoicePage(QWizardPage):

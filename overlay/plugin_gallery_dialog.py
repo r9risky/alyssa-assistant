@@ -74,10 +74,12 @@ class PluginGalleryDialog(QDialog):
         threading.Thread(target=self._fetch, daemon=True).start()
 
     def _fetch(self):
+        from .widgets import safe_emit
+
         try:
-            self._loaded_signal.emit(True, "", plugin_gallery.fetch_index())
+            safe_emit(self, self._loaded_signal, True, "", plugin_gallery.fetch_index())
         except plugin_gallery.GalleryError as e:
-            self._loaded_signal.emit(False, str(e), [])
+            safe_emit(self, self._loaded_signal, False, str(e), [])
 
     def _on_loaded(self, ok: bool, message: str, entries: list):
         if not ok:

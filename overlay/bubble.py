@@ -317,7 +317,7 @@ class SpeechBubble(_TopmostWindowMixin, QWidget):
             cb.setText(copied)
         self._last_rendered = None
         self._show_markup("&gt; sys: copied")
-        QTimer.singleShot(900, self._render_current_page)
+        QTimer.singleShot(900, self, self._render_current_page)
         return self._full_text
 
     def wheelEvent(self, event):

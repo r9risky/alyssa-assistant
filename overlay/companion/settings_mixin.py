@@ -53,14 +53,19 @@ class SettingsMixin:
         dialog.finished.connect(self._on_settings_dialog_finished)
         dialog.ensurePolished()
         dialog.updateGeometry()
-        QTimer.singleShot(0, lambda: self._show_settings_dialog(dialog))
+        QTimer.singleShot(0, self, lambda: self._show_settings_dialog(dialog))
 
     def _show_settings_dialog(self, dialog):
+        from ..widgets import is_qt_object_valid
+
         if getattr(self, "_settings_dialog", None) is not dialog:
+            return
+        if not is_qt_object_valid(self) or not is_qt_object_valid(dialog):
+            self._settings_dialog = None
             return
         dialog.show()
         dialog.finalize_initial_layout()
-        QTimer.singleShot(0, dialog.finalize_initial_layout)
+        QTimer.singleShot(0, dialog, dialog.finalize_initial_layout)
         dialog.raise_()
         dialog.activateWindow()
 

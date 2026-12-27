@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import sys
 import tempfile
 
 from PySide6.QtCore import (
@@ -12,44 +13,73 @@ from PySide6.QtWidgets import (
     QWidget, QPushButton, QGraphicsDropShadowEffect, QGraphicsOpacityEffect,
 )
 
+_DEFAULT_COLOR_THEMES = {
+    "dark": {
+        "name": "Dark Indigo",
+        "bg": "#0B0F19", "panel": "#151C2C", "card": "#1E293B", "border": "#2E3B52",
+        "text": "#F8FAFC", "subtext": "#94A3B8",
+        "accent": "#6366F1", "accent_hover": "#818CF8", "accent_press": "#4F46E5", "accent2": "#38BDF8",
+        "header_grad_start": "#0F172A", "header_grad_end": "#1E1B4B",
+        "menu_hover": "#243047", "slider_groove": "#1E293B", "slider_fill": "#6366F1",
+        "success": "#10B981", "warning": "#F59E0B", "danger": "#EF4444",
+        "bubble_top": (21, 28, 44, 245), "bubble_bottom": (15, 20, 32, 245),
+        "bubble_border": (99, 102, 241, 190), "bubble_text": "#F8FAFC", "bubble_shadow": (2, 6, 12),
+    },
+    "light": {
+        "name": "Light Slate",
+        "bg": "#F8FAFC", "panel": "#FFFFFF", "card": "#F1F5F9", "border": "#E2E8F0",
+        "text": "#0F172A", "subtext": "#64748B",
+        "accent": "#4F46E5", "accent_hover": "#6366F1", "accent_press": "#3730A3", "accent2": "#0EA5E9",
+        "header_grad_start": "#0F172A", "header_grad_end": "#1E293B",
+        "menu_hover": "#F1F5F9", "slider_groove": "#E2E8F0", "slider_fill": "#4F46E5",
+        "success": "#10B981", "warning": "#F59E0B", "danger": "#EF4444",
+        "bubble_top": (255, 255, 255, 250), "bubble_bottom": (248, 250, 252, 250),
+        "bubble_border": (79, 70, 229, 180), "bubble_text": "#0F172A", "bubble_shadow": (15, 23, 42),
+    },
+}
 
-def _load_color_themes() -> dict:
-    """Load repo-root color_themes.json; bubble_* lists → tuples. Hardcoded dark/light on error."""
-    json_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "color_themes.json")
+
+def _default_themes_copy() -> dict:
+    return {k: dict(v) for k, v in _DEFAULT_COLOR_THEMES.items()}
+
+
+def _resolve_color_themes_path() -> str:
+    """Resolve color_themes.json next to Alyssa.exe when frozen (matching updater.PRESERVED_FILES)."""
+    source_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "color_themes.json"
+    )
+    if getattr(sys, "frozen", False):
+        exe_path = os.path.join(os.path.dirname(sys.executable), "color_themes.json")
+        if os.path.exists(exe_path):
+            return exe_path
+    return source_path
+
+
+def _load_color_themes(json_path: str | None = None) -> dict:
+    """Load color_themes.json; bubble_* lists -> tuples. Guarantees dark/light fallbacks."""
+    path = json_path or _resolve_color_themes_path()
     _TUPLE_KEYS = ("bubble_top", "bubble_bottom", "bubble_border", "bubble_shadow")
+    themes = _default_themes_copy()
     try:
-        with open(json_path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             raw = json.load(f)
-        for theme in raw.values():
+        if not isinstance(raw, dict):
+            return themes
+        loaded = {}
+        for name, theme in raw.items():
+            if not isinstance(name, str) or not isinstance(theme, dict):
+                continue
+            normalized = dict(theme)
             for k in _TUPLE_KEYS:
-                if k in theme and isinstance(theme[k], list):
-                    theme[k] = tuple(theme[k])
-        return raw
-    except (OSError, json.JSONDecodeError):
-        return {
-            "dark": {
-                "name": "Dark Indigo",
-                "bg": "#0B0F19", "panel": "#151C2C", "card": "#1E293B", "border": "#2E3B52",
-                "text": "#F8FAFC", "subtext": "#94A3B8",
-                "accent": "#6366F1", "accent_hover": "#818CF8", "accent_press": "#4F46E5", "accent2": "#38BDF8",
-                "header_grad_start": "#0F172A", "header_grad_end": "#1E1B4B",
-                "menu_hover": "#243047", "slider_groove": "#1E293B", "slider_fill": "#6366F1",
-                "success": "#10B981", "warning": "#F59E0B", "danger": "#EF4444",
-                "bubble_top": (21, 28, 44, 245), "bubble_bottom": (15, 20, 32, 245),
-                "bubble_border": (99, 102, 241, 190), "bubble_text": "#F8FAFC", "bubble_shadow": (2, 6, 12),
-            },
-            "light": {
-                "name": "Light Slate",
-                "bg": "#F8FAFC", "panel": "#FFFFFF", "card": "#F1F5F9", "border": "#E2E8F0",
-                "text": "#0F172A", "subtext": "#64748B",
-                "accent": "#4F46E5", "accent_hover": "#6366F1", "accent_press": "#3730A3", "accent2": "#0EA5E9",
-                "header_grad_start": "#0F172A", "header_grad_end": "#1E293B",
-                "menu_hover": "#F1F5F9", "slider_groove": "#E2E8F0", "slider_fill": "#4F46E5",
-                "success": "#10B981", "warning": "#F59E0B", "danger": "#EF4444",
-                "bubble_top": (255, 255, 255, 250), "bubble_bottom": (248, 250, 252, 250),
-                "bubble_border": (79, 70, 229, 180), "bubble_text": "#0F172A", "bubble_shadow": (15, 23, 42),
-            },
-        }
+                if k in normalized and isinstance(normalized[k], list):
+                    normalized[k] = tuple(normalized[k])
+            loaded[name] = normalized
+        for required in ("dark", "light"):
+            if required not in loaded:
+                loaded[required] = themes[required]
+        return loaded
+    except (OSError, json.JSONDecodeError, ValueError):
+        return themes
 
 
 COLOR_THEMES = _load_color_themes()

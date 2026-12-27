@@ -44,6 +44,7 @@ class WindowMixin:
         if sys.platform == "win32":
             QTimer.singleShot(
                 0,
+                self,
                 lambda: self._apply_windows_topmost(
                     self,
                     bool(self.settings.get("always_on_top", True))
