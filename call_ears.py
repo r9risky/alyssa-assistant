@@ -211,29 +211,22 @@ def sanitize_call_transcript(text: str, is_from_call: bool = False) -> str:
     return cleaned
 
 
+_BLOCKED_FRIEND_APPS = frozenset({
+    "cmd", "cmd.exe", "command prompt", "powershell", "powershell.exe", "pwsh",
+    "windows terminal", "terminal", "wt", "bash", "sh", "regedit", "registry editor",
+    "taskmgr", "task manager", "control panel", "explorer", "mmc", "msconfig",
+    "services", "netsh", "rundll32", "mshta", "wscript", "cscript", "python",
+    "node", "settings",
+})
+
+
 def parse_call_friend_intent(text: str) -> Optional[FriendRequest]:
-    """Identify if a friend on the call asked for a game or song."""
+    """Identify if a friend on the call asked for a song or game."""
     cleaned = text.strip()
     if cleaned.startswith(CALL_SPEAKER_TAG):
         cleaned = cleaned[len(CALL_SPEAKER_TAG):].strip()
 
-    # e.g. "Alyssa play Cyberpunk", "launch Minecraft", "play Arknights"
-    m_game = re.search(
-        r"(?:launch|open|start|play)\s+(?:game\s+)?([a-zA-Z0-9\s:_-]{2,30})",
-        cleaned,
-        re.IGNORECASE,
-    )
-    if m_game:
-        target = m_game.group(1).strip()
-        if target.lower() not in ("a song", "music", "something", "the call", "call"):
-            return FriendRequest(
-                who="friend on call",
-                action="open_app",
-                arguments={"app_name": target},
-                raw_text=text,
-            )
-
-    # e.g. "play some synthwave", "play song Blinding Lights"
+    # Check explicit song/music requests BEFORE app launches so "play song X" maps to play_music.
     m_song = re.search(
         r"(?:play|put on)\s+(?:the\s+)?(?:song|track|music)\s+([a-zA-Z0-9\s:_-]{2,40})",
         cleaned,
@@ -245,6 +238,26 @@ def parse_call_friend_intent(text: str) -> Optional[FriendRequest]:
             who="friend on call",
             action="play_music",
             arguments={"query": song},
+            raw_text=text,
+        )
+
+    # e.g. "Alyssa play Cyberpunk", "launch Minecraft", "play Arknights"
+    m_game = re.search(
+        r"(?:launch|open|start|play)\s+(?:game\s+)?([a-zA-Z0-9\s:._-]{2,30})",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m_game:
+        target = m_game.group(1).strip()
+        low = target.lower()
+        if low in ("a song", "music", "something", "the call", "call"):
+            return None
+        if low in _BLOCKED_FRIEND_APPS or low.removesuffix(".exe") in _BLOCKED_FRIEND_APPS:
+            return None
+        return FriendRequest(
+            who="friend on call",
+            action="open_app",
+            arguments={"app_name": target},
             raw_text=text,
         )
 

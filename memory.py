@@ -552,8 +552,20 @@ def append_transcript_turn(
                 pass
 
 
+_MAX_TRANSCRIPT_FILES = 30
+_DISK_TURN_RE = re.compile(
+    r"^\*\*\[(\d{2}:\d{2})\]\s+You:\*\*\s*(.*?)\s+\*\*Alyssa:\*\*\s*(.*)$"
+)
+
+
+def _format_transcript_entry(date_str: str, time_str: str, user: str, assistant: str) -> str:
+    return f"[{date_str} {time_str}] You: {user} | Alyssa: {assistant}"
+
+
 def search_transcripts(query: str = "", date_hint: str = "", limit: int = 8) -> list[str]:
-    """Search daily chat transcripts (in-memory + transcripts/*.md) by keyword or date."""
+    """Search daily chat transcripts (in-memory + transcripts/*.md) newest-first by keyword or date."""
+    if limit <= 0:
+        return []
     q = (query or "").strip().lower()
     hint = (date_hint or "").strip().lower()
     target_date = None
@@ -572,7 +584,9 @@ def search_transcripts(query: str = "", date_hint: str = "", limit: int = 8) -> 
         for item in reversed(_TRANSCRIPT_BUFFER):
             if target_date and item["date"] != target_date:
                 continue
-            combined = f"[{item['date']} {item['time']}] You: {item['user']} | Alyssa: {item['assistant']}"
+            combined = _format_transcript_entry(
+                item["date"], item["time"], item["user"], item["assistant"]
+            )
             if not q or q in combined.lower():
                 if combined not in seen:
                     results.append(combined)
@@ -586,7 +600,7 @@ def search_transcripts(query: str = "", date_hint: str = "", limit: int = 8) -> 
             files = sorted(
                 (f for f in os.listdir(t_dir) if f.endswith(".md")),
                 reverse=True,
-            )
+            )[:_MAX_TRANSCRIPT_FILES]
             for fname in files:
                 file_date = fname[:-3]
                 if target_date and file_date != target_date:
@@ -594,21 +608,27 @@ def search_transcripts(query: str = "", date_hint: str = "", limit: int = 8) -> 
                 fpath = os.path.join(t_dir, fname)
                 with open(fpath, "r", encoding="utf-8") as f:
                     lines = f.read().splitlines()
-                block = []
+                blocks: list[list[str]] = []
+                block: list[str] = []
                 for line in lines:
                     if line.startswith("- **["):
                         if block:
-                            entry_txt = f"[{file_date}] " + " ".join(block)
-                            if (not q or q in entry_txt.lower()) and entry_txt not in seen:
-                                results.append(entry_txt)
-                                seen.add(entry_txt)
-                                if len(results) >= limit:
-                                    return results
+                            blocks.append(block)
                         block = [line[2:].strip()]
                     elif block and line.strip():
                         block.append(line.strip())
                 if block:
-                    entry_txt = f"[{file_date}] " + " ".join(block)
+                    blocks.append(block)
+
+                for raw_block in reversed(blocks):
+                    joined = " ".join(raw_block)
+                    m = _DISK_TURN_RE.match(joined)
+                    if m:
+                        entry_txt = _format_transcript_entry(
+                            file_date, m.group(1), m.group(2).strip(), m.group(3).strip()
+                        )
+                    else:
+                        entry_txt = f"[{file_date}] {joined}"
                     if (not q or q in entry_txt.lower()) and entry_txt not in seen:
                         results.append(entry_txt)
                         seen.add(entry_txt)

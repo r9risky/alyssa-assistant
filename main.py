@@ -650,6 +650,9 @@ def run_assistant_loop(bridge=None):
                 print(f"[preflight] User typed {text!r} but LLM is not configured yet.")
                 speak(msg, bridge)
 
+    import memory
+    memory.enable_disk_transcripts(bool(getattr(config, "REMEMBER_CHATS_ENABLED", True)))
+
     global _watcher_thread
     if getattr(config, "ENABLE_BACKGROUND_WATCHER", True) and not (
         _watcher_thread and _watcher_thread.is_alive()  # the loop may be restarting after a crash
