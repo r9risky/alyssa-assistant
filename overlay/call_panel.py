@@ -244,6 +244,14 @@ class CallPanelWidget(_TopmostWindowMixin, QWidget):
 
     def _on_end_clicked(self):
         self.session.end_call()
+        try:
+            import threading
+            import discord_bot
+
+            if discord_bot.connected():
+                threading.Thread(target=discord_bot.leave, daemon=True, name="discord-leave").start()
+        except Exception:
+            pass
 
     def toggle_minimize(self):
         self._minimized = not self._minimized

@@ -146,6 +146,16 @@ def play_pcm(pcm48_stereo: bytes) -> bool:
         return False
 
 
+def _sanitize_display_name(name: str) -> str:
+    """Strip control characters and prompt-injection delimiters from Discord display names."""
+    cleaned = "".join(
+        ch for ch in str(name or "")
+        if ch.isalnum() or ch in (" ", "_", "-", ".", "'")
+    )
+    cleaned = " ".join(cleaned.split())[:32].strip()
+    return cleaned or "friend"
+
+
 async def _ensure_playing():
     vc = _voice_client()
     if vc is None:
@@ -158,6 +168,13 @@ async def _ensure_playing():
             print(f"[discord] Sent {source.frames * 20} ms of voice to the channel "
                   f"(peak {source.peak}/32767, voice encryption: {_dave_state(vc)})"
                   + (f"; playback error: {type(error).__name__}: {error}" if error else ""))
+            # If play_pcm() appended audio just as _QueueSource returned b"", restart playback.
+            if not error:
+                with _audio_lock:
+                    has_more = bool(_audio)
+                loop = _loop
+                if has_more and loop is not None and loop.is_running() and _voice_client() is not None:
+                    asyncio.run_coroutine_threadsafe(_ensure_playing(), loop)
 
         vc.play(source, after=after)
 
@@ -195,7 +212,11 @@ def stop_audio() -> None:
 def play_file(path: str, stop_event=None) -> bool | None:
     """Say an audio file in the channel and wait. True if it finished, False if cut off,
     None if Discord couldn't play it (the caller then plays it on the speakers)."""
-    pcm = decode_file(path)
+    try:
+        pcm = decode_file(path)
+    except Exception as e:
+        print(f"[discord] Couldn't decode audio file for voice channel: {e}")
+        return None
     if not play_pcm(pcm):
         return None
     wait_for_playback(len(pcm) / (48000 * 4), stop_event)
@@ -238,6 +259,17 @@ def can_listen() -> bool:
     return voice_recv is not None
 
 
+def _handle_bot_disconnected() -> None:
+    """Clean up listeners, audio buffer, and HUD state when kicked or disconnected."""
+    stop_audio()
+    _stop_listening()
+    try:
+        import call_ears
+        call_ears.get_call_session().end_call()
+    except Exception:
+        pass
+
+
 def start() -> str | None:
     """Log the bot in if it's switched on. Returns a problem to show, or None."""
     global _client, _loop, _thread, _status
@@ -258,12 +290,13 @@ def start() -> str | None:
         intents = discord.Intents.none()
         intents.guilds = True
         intents.voice_states = True  # to find the voice channel you're in
-        _loop = asyncio.new_event_loop()
+        loop = asyncio.new_event_loop()
+        _loop = loop
         _status = "connecting"
 
         def run():
-            global _client, _status
-            asyncio.set_event_loop(_loop)
+            global _client, _loop, _status
+            asyncio.set_event_loop(loop)
             client = discord.Client(intents=intents)
             _client = client
 
@@ -275,21 +308,28 @@ def start() -> str | None:
 
             @client.event
             async def on_voice_state_update(member, before, after):
+                # Detect moderator kick / disconnect of the bot itself.
+                bot_user = getattr(client, "user", None)
+                if bot_user is not None and getattr(member, "id", None) == bot_user.id:
+                    if before.channel is not None and after.channel is None:
+                        _handle_bot_disconnected()
+                    return
                 vc = _voice_client()
                 if vc is None or member.bot or before.channel == after.channel:
                     return
                 if after.channel == vc.channel:
                     import call_ears
 
+                    safe_name = _sanitize_display_name(getattr(member, "display_name", ""))
                     # Spoken off this loop: speech waits on her lock and calls back into it.
                     threading.Thread(
-                        target=call_ears.greet_joiner, args=(member.display_name,), daemon=True
+                        target=call_ears.greet_joiner, args=(safe_name,), daemon=True
                     ).start()
                 elif before.channel == vc.channel and not _humans(vc.channel):
                     asyncio.get_running_loop().create_task(_leave_if_still_alone())
 
             try:
-                _loop.run_until_complete(client.start(token))
+                loop.run_until_complete(client.start(token))
             except discord.LoginFailure:
                 _status = "the token was rejected"
                 print("[discord] Login failed: check the bot token in Settings.")
@@ -297,7 +337,15 @@ def start() -> str | None:
                 _status = f"stopped ({e})"
                 print(f"[discord] Bot stopped: {e}")
             finally:
+                stop_audio()
+                _stop_listening()
                 _client = None
+                if _loop is loop:
+                    _loop = None
+                try:
+                    loop.close()
+                except Exception:
+                    pass
 
         _thread = threading.Thread(target=run, daemon=True, name="discord-bot")
         _thread.start()
@@ -315,12 +363,34 @@ def _log_discord_warnings() -> None:
 
 
 def stop() -> None:
-    global _status
+    global _status, _client, _loop, _thread
+    stop_audio()
+    _stop_listening()
     client, loop, thread = _client, _loop, _thread
     if client is not None and loop is not None and loop.is_running():
-        asyncio.run_coroutine_threadsafe(client.close(), loop)
+        async def _shutdown():
+            vc = _voice_client()
+            if vc is not None:
+                try:
+                    await vc.disconnect(force=True)
+                except Exception:
+                    pass
+            await client.close()
+
+        try:
+            asyncio.run_coroutine_threadsafe(_shutdown(), loop).result(timeout=4.0)
+        except Exception:
+            pass
     if thread is not None and thread is not threading.current_thread():
         thread.join(timeout=5)
+    if loop is not None and not loop.is_running() and not loop.is_closed():
+        try:
+            loop.close()
+        except Exception:
+            pass
+    _client = None
+    _loop = None
+    _thread = None
     _status = "off"
 
 
@@ -349,11 +419,16 @@ def _humans(channel) -> list:
 
 
 def channel_members() -> list[str]:
-    """Display names of your friends (not you, not bots) in her voice channel."""
+    """Sanitized display names of your friends (not you, not bots) in her voice channel."""
     vc = _voice_client()
     if vc is None:
         return []
-    return [m.display_name for m in _humans(vc.channel) if m.id != owner_id()]
+    owner = owner_id()
+    return [
+        _sanitize_display_name(getattr(m, "display_name", ""))
+        for m in _humans(vc.channel)
+        if not owner or m.id != owner
+    ]
 
 
 LEAVE_EMPTY_CALL_AFTER_SECONDS = 60.0
@@ -394,7 +469,10 @@ def find_channel(guilds, owner: int, server: str = "", channel: str = ""):
 
 async def _join(server: str, channel: str) -> str:
     global _cant_speak
-    target = find_channel(_client.guilds, owner_id(), server, channel)
+    owner = owner_id()
+    if not owner and not (server or "").strip() and not (channel or "").strip():
+        return "Set your Discord User ID in Settings > Discord first so I can find which voice channel you're in."
+    target = find_channel(_client.guilds, owner, server, channel)
     if target is None:
         if not _client.guilds:
             return "I'm not in any server yet. Use the invite link from Settings to add me."
@@ -422,14 +500,18 @@ def join(server: str = "", channel: str = "") -> str:
 async def _leave() -> str:
     vc = _voice_client()
     if vc is None:
+        _stop_listening()
         return "I wasn't in a voice channel."
-    await vc.disconnect()
-    _stop_listening()
+    try:
+        await vc.disconnect()
+    finally:
+        _stop_listening()
     return "Left the voice channel."
 
 
 def leave() -> str:
     stop_audio()
+    _stop_listening()
     try:
         return _run(_leave())
     except Exception as e:
@@ -516,25 +598,36 @@ class FriendListener:
     GAP_SECONDS = 0.8
     MIN_SECONDS = 0.5
     MAX_SECONDS = 15.0
+    MAX_BUFFER_BYTES = int(16.0 * 48000 * 4)  # hard per-speaker cap even while Whisper is busy
+    MAX_SPEAKERS = 16
+    QUEUE_BACKLOG = 8
 
     def __init__(self, handle=None):
         self._buffers: dict[int, tuple[str, bytearray, float]] = {}
         self._lock = threading.Lock()
         self._handle = handle
         self._stopped = threading.Event()
+        self._pending: "queue.Queue[tuple[str, bytes]]" = queue.Queue(maxsize=self.QUEUE_BACKLOG)
         self.last_packet = time.monotonic()
         threading.Thread(target=self._loop, daemon=True, name="discord-listen").start()
+        threading.Thread(target=self._worker_loop, daemon=True, name="discord-listen-worker").start()
 
     def on_audio(self, user, data) -> None:
-        if user is None or getattr(user, "bot", False) or user.id == owner_id():
+        owner = owner_id()
+        if user is None or getattr(user, "bot", False) or (owner and user.id == owner):
             return  # your own voice reaches her through your mic as usual
         pcm = getattr(data, "pcm", b"")
         if not pcm:
             return
         self.last_packet = time.monotonic()
         with self._lock:
-            name, buf, _ = self._buffers.get(user.id, (user.display_name, bytearray(), 0.0))
-            buf.extend(pcm)
+            if user.id not in self._buffers and len(self._buffers) >= self.MAX_SPEAKERS:
+                return
+            safe_name = _sanitize_display_name(getattr(user, "display_name", ""))
+            name, buf, _ = self._buffers.get(user.id, (safe_name, bytearray(), 0.0))
+            remaining = self.MAX_BUFFER_BYTES - len(buf)
+            if remaining > 0:
+                buf.extend(pcm[:remaining])
             self._buffers[user.id] = (name, buf, time.monotonic())
 
     def finished(self, now: float) -> list[tuple[str, bytes]]:
@@ -549,16 +642,37 @@ class FriendListener:
                         done.append((name, bytes(buf)))
         return done
 
+    def _enqueue(self, item: tuple[str, bytes]) -> None:
+        while True:
+            try:
+                self._pending.put_nowait(item)
+                return
+            except queue.Full:
+                try:
+                    self._pending.get_nowait()
+                except queue.Empty:
+                    pass
+
     def _loop(self) -> None:
         while not self._stopped.wait(0.2):
-            for name, pcm in self.finished(time.monotonic()):
-                try:
-                    (self._handle or _handle_utterance)(name, pcm)
-                except Exception as e:
-                    print(f"[discord] Couldn't handle what {name} said: {e}")
+            for item in self.finished(time.monotonic()):
+                self._enqueue(item)
+
+    def _worker_loop(self) -> None:
+        while not self._stopped.is_set():
+            try:
+                name, pcm = self._pending.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                (self._handle or _handle_utterance)(name, pcm)
+            except Exception as e:
+                print(f"[discord] Couldn't handle what {name} said: {e}")
 
     def stop(self) -> None:
         self._stopped.set()
+        with self._lock:
+            self._buffers.clear()
 
 
 def to_whisper_audio(pcm48_stereo: bytes) -> np.ndarray:

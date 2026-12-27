@@ -259,6 +259,11 @@ def _remember_turn(user_text: str, assistant_text: str):
         > max_characters
     ):
         del _conversation_history[:2]
+    if getattr(memory_config, "REMEMBER_CHATS_ENABLED", True):
+        try:
+            memory.append_transcript_turn(user_text, assistant_text)
+        except Exception as e:
+            telemetry.log(f"[memory] Couldn't record chat transcript turn: {e}")
 
 
 _CANT_DO_THAT_REPLY = (
