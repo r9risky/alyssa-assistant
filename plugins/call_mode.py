@@ -284,12 +284,13 @@ def confirm_friend_request(args: Optional[dict] = None, confirm: bool = True, **
     if not confirm:
         return f"Declined request from {req.who} to {req.action.replace('_', ' ')}."
 
-    # Execute the confirmed request
+    # Execute the confirmed request inside tool_confirmation_context so _confirm never falls back to input().
     try:
         import actions
         func = actions.FUNCTIONS.get(req.action)
         if func is not None:
-            res = func(**req.arguments)
+            with actions.tool_confirmation_context(req.action, req.arguments, approved=True):
+                res = func(**req.arguments)
             return f"Approved! Running {req.action}: {res}"
         return f"Unknown action {req.action}."
     except Exception as e:

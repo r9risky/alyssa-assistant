@@ -79,7 +79,8 @@ def install(entry: dict, base_url: str = GALLERY_BASE_URL) -> str:
     tmp = path + ".download"
     with open(tmp, "wb") as f:
         f.write(response.content)
-    if sorted(plugin_permissions.declared(tmp) or []) != sorted(entry["permissions"]):
+    declared_perms = plugin_permissions.declared(tmp)
+    if declared_perms is None or sorted(declared_perms) != sorted(entry["permissions"]):
         os.remove(tmp)
         raise GalleryError(f"{name} asks for different permissions than the gallery lists, so I didn't install it.")
     os.replace(tmp, path)

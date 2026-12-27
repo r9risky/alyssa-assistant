@@ -64,11 +64,21 @@ def declared(path: str) -> list[str] | None:
     except (OSError, SyntaxError, ValueError):
         return None
     for node in tree.body:
+        value_node = None
         if isinstance(node, ast.Assign) and any(
             isinstance(t, ast.Name) and t.id == "PERMISSIONS" for t in node.targets
         ):
+            value_node = node.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "PERMISSIONS"
+            and node.value is not None
+        ):
+            value_node = node.value
+        if value_node is not None:
             try:
-                value = ast.literal_eval(node.value)
+                value = ast.literal_eval(value_node)
             except ValueError:
                 return None
             if isinstance(value, (list, tuple, set)):
@@ -93,7 +103,8 @@ def _save(data: dict) -> None:
 
 
 def _wanted(path: str) -> list[str]:
-    return declared(path) or [UNDECLARED]
+    perms = declared(path)
+    return [UNDECLARED] if perms is None else perms
 
 
 def needs_approval(filename: str, path: str) -> list[str] | None:
@@ -133,6 +144,8 @@ def grandfather_existing(plugins_dir: str) -> None:
 
 def describe(permissions: list[str]) -> str:
     """One line per permission, for the approval prompt."""
+    if not permissions:
+        return "• No special permissions (runs in sandbox)"
     lines = []
     for p in permissions:
         if p == UNDECLARED:

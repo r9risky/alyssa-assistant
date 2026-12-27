@@ -84,6 +84,9 @@ def enable_security_camera() -> str:
     global _armed, _thread, _stop_event, _camera_error, _motion_detected_at, _latest_frame
     if cv2 is None:
         return _CV2_MISSING_MSG
+    from actions.confirmation import _confirm
+    if not _confirm("turn on the security camera for motion detection"):
+        return "Cancelled by user."
     with _lock:
         if _armed:
             return "The security camera is already on."
@@ -135,6 +138,9 @@ def capture_camera_snapshot() -> str:
     """Save one still to Pictures (same as take_screenshot). Works armed or not."""
     if cv2 is None:
         return _CV2_MISSING_MSG
+    from actions.confirmation import _confirm
+    if not _confirm("take a snapshot with the webcam"):
+        return "Cancelled by user."
     frame = None
     with _lock:
         if _armed and _latest_frame is not None:

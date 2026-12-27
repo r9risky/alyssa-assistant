@@ -12,28 +12,74 @@ Claude Code, Codex, and OpenCode:
 from __future__ import annotations
 
 import datetime
-import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import startup_logging
+import os
+import secrets
+import sys
 import threading
 
+from actions.confirmation import _confirm
 import config
+import startup_logging
 import user_settings
 
 GUI_PANEL_TITLE = "Coding buddy mode"
 WATCH_INTERVAL_SECONDS = 10
+UNTRUSTED_OUTPUTS = {"husk_code_companion"}
+
+if getattr(sys, "frozen", False):
+    _BASE_DIR = os.path.dirname(sys.executable)
+else:
+    _BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TOKEN_FILE = os.path.join(_BASE_DIR, "husk_token.json")
 
 _lock = threading.RLock()
 _recent_events: list[dict] = []
 _pending_alerts: list[str] = []
-_http_server: HTTPServer | None = None
+_http_server: ThreadingHTTPServer | None = None
 _http_thread: threading.Thread | None = None
+_cached_token: str | None = None
+_cached_token_path: str | None = None
+_cached_token_mtime: float | None = None
 
 # Reloading add-ons runs this file again: the copy before this one still holds the port.
 _previous = sys.modules.get("plugins.code_husk_mode")
 if _previous is not None and hasattr(_previous, "stop_husk_server"):
     _previous.stop_husk_server()
+
+
+def husk_token(regenerate: bool = False) -> str:
+    """Return the per-install secret required in X-Alyssa-Husk-Token."""
+    global _cached_token, _cached_token_path, _cached_token_mtime
+    with _lock:
+        if not regenerate:
+            try:
+                mtime = os.path.getmtime(TOKEN_FILE)
+                if _cached_token and _cached_token_path == TOKEN_FILE and _cached_token_mtime == mtime:
+                    return _cached_token
+                with open(TOKEN_FILE, "r", encoding="utf-8") as f:
+                    saved = str(json.load(f).get("token", ""))
+                if len(saved) >= 20:
+                    _cached_token = saved
+                    _cached_token_path = TOKEN_FILE
+                    _cached_token_mtime = mtime
+                    return saved
+            except (OSError, ValueError, AttributeError):
+                pass
+        fresh = secrets.token_urlsafe(24)
+        try:
+            tmp = TOKEN_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"token": fresh}, f)
+            os.replace(tmp, TOKEN_FILE)
+            _cached_token_mtime = os.path.getmtime(TOKEN_FILE)
+        except OSError:
+            _cached_token_mtime = None
+        _cached_token = fresh
+        _cached_token_path = TOKEN_FILE
+        return fresh
 
 
 def record_husk_event(
@@ -71,6 +117,8 @@ def record_husk_event(
             _pending_alerts.append(alert_msg)
         elif ev_type.lower() in ("stop", "completed", "done", "subagentstop") and summ:
             _pending_alerts.append(f"Coding agent finished: {summ}")
+        if len(_pending_alerts) > 50:
+            del _pending_alerts[:-50]
 
     if getattr(config, "HUSK_MODE_ENABLED", False) and not getattr(config, "QUIET_MODE", False):
         try:
@@ -99,9 +147,12 @@ def clear_husk_events() -> None:
 def get_claude_code_hook_snippet(port: int | None = None) -> str:
     """Return a JSON snippet for `.claude/settings.json` to forward hook events to Alyssa."""
     p = int(port or getattr(config, "HUSK_PORT", 47831))
+    tok = husk_token()
     cmd = (
         f"curl -sS -X POST http://127.0.0.1:{p}/hook "
-        "-H 'Content-Type: application/json' -d @- >/dev/null 2>&1 || true"
+        "-H 'Content-Type: application/json' "
+        f"-H 'X-Alyssa-Husk-Token: {tok}' "
+        "-d @- >/dev/null 2>&1 || true"
     )
     hook_cfg = {
         "hooks": {
@@ -114,13 +165,30 @@ def get_claude_code_hook_snippet(port: int | None = None) -> str:
 
 
 class _HuskRequestHandler(BaseHTTPRequestHandler):
+    timeout = 5.0
+
     def do_POST(self):
         if self.path not in ("/hook", "/husk", "/"):
             self.send_response(404)
             self.end_headers()
             return
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        raw = self.rfile.read(min(length, 65536)) if length > 0 else b"{}"
+        # Reject cross-origin browser requests (blocks fetch(..., {mode: 'no-cors'}) CSRF).
+        if self.headers.get("Origin"):
+            self.send_response(403)
+            self.end_headers()
+            return
+        supplied = self.headers.get("X-Alyssa-Husk-Token", "")
+        if not hmac.compare_digest(supplied, husk_token()):
+            self.send_response(403)
+            self.end_headers()
+            return
+        try:
+            length = max(0, min(int(self.headers.get("Content-Length", "0") or "0"), 65536))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+        except (ValueError, OSError):
+            self.send_response(400)
+            self.end_headers()
+            return
         try:
             payload = json.loads(raw.decode("utf-8", errors="replace"))
         except Exception:
@@ -161,9 +229,10 @@ def start_husk_server(port: int | None = None) -> bool:
             return True
         target_port = int(port or getattr(config, "HUSK_PORT", 47831))
         try:
-            server = HTTPServer(("127.0.0.1", target_port), _HuskRequestHandler)
+            server = ThreadingHTTPServer(("127.0.0.1", target_port), _HuskRequestHandler)
         except OSError:
             return False
+        server.daemon_threads = True
         _http_server = server
         _http_thread = threading.Thread(target=server.serve_forever, daemon=True)
         _http_thread.start()
@@ -171,24 +240,35 @@ def start_husk_server(port: int | None = None) -> bool:
 
 
 def stop_husk_server() -> None:
-    """Stop the local coding buddy webhook listener if running."""
+    """Stop the local coding buddy webhook listener without blocking the Qt GUI thread."""
     global _http_server, _http_thread
     with _lock:
         server = _http_server
         _http_server = None
         _http_thread = None
     if server is not None:
-        try:
-            server.shutdown()
-            server.server_close()
-        except Exception:
-            pass
+        def _close():
+            try:
+                server.shutdown()
+                server.server_close()
+            except Exception:
+                pass
+
+        closer = threading.Thread(target=_close, daemon=True, name="husk-server-stop")
+        closer.start()
+        closer.join(timeout=1.5)
+
+
+def on_unload() -> None:
+    stop_husk_server()
 
 
 def husk_code_companion(action: str = "status", message: str = "") -> str:
     """Inspect or control Coding buddy mode for Claude Code, Codex, and OpenCode."""
     act = (action or "status").strip().lower()
     if act == "enable":
+        if not _confirm("enable Coding buddy mode and start its local webhook listener"):
+            return "Cancelled by user."
         user_settings.change("HUSK_MODE_ENABLED", True)
         started = start_husk_server()
         port = getattr(config, "HUSK_PORT", 47831)

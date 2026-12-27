@@ -308,12 +308,19 @@ class PluginsTabMixin:
 
     def _on_save_plugin(self):
         filename = self._current_plugin_file
-        if filename:
-            try:  # pressing Save on code you edited here counts as approving it
-                plugin_permissions.approve(filename, os.path.join(plugin_loader.PLUGINS_DIR, filename))
-            except OSError:
-                pass
-            self._save_plugin_file(filename)
+        if not filename:
+            return
+        if not self._save_plugin_file(filename, reload_after=False):
+            return
+        path = os.path.join(plugin_loader.PLUGINS_DIR, filename)
+        try:  # pressing Save on code you edited here counts as approving the saved code
+            plugin_permissions.approve(filename, path)
+        except OSError:
+            pass
+        self._show_plugin_permissions(filename, path)
+        self._reload_plugins_backend()
+        bare_name = filename[1:] if filename.startswith("_") else filename
+        self.plugin_status_label.setText(f"✓ Saved and reloaded {bare_name}")
 
     def _reload_plugins_backend(self):
         """Reload plugins into this session (actions.FUNCTIONS/PLUGIN_TOOLS, brain.TOOLS) and rebuild plugin GUI tabs."""

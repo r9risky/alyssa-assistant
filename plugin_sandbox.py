@@ -11,21 +11,39 @@ shortcut: the audit hook stops honest mistakes and casual misuse, not a determin
 attacker who finds a gap in CPython; OS-level isolation (AppContainer / job objects)
 is the upgrade if add-ons from strangers become common.
 """
+import atexit
 import json
 import os
 import queue
 import subprocess
 import sys
 import threading
+import weakref
+
+import credential_store
 
 CALL_TIMEOUT_SECONDS = 60
 START_TIMEOUT_SECONDS = 30
 HOST_FLAG = "--plugin-host"
-_SECRET_ENV_VARS = (
-    "GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_LLM_API_KEY",
-    "SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET", "YOUTUBE_API_KEY", "DISCORD_BOT_TOKEN",
+_SECRET_ENV_VARS = frozenset(
+    set(credential_store.SECRET_ENV_VARS.keys())
+    | {v for v in credential_store.SECRET_ENV_VARS.values() if v}
 )
 _DEVICE_PERMISSIONS = {"keyboard_mouse", "screen", "microphone", "camera"}  # these need native code
+_KEYRING_DLL_MARKERS = ("advapi32", "crypt32", "credui", "wincred", "secur32", "libsecret")
+_KEYRING_SYM_MARKERS = ("credread", "credwrite", "credenumerate", "cryptunprotectdata")
+_LIVE_SANDBOXES: "weakref.WeakSet[SandboxedPlugin]" = weakref.WeakSet()
+
+
+def _cleanup_live_sandboxes() -> None:
+    for box in list(_LIVE_SANDBOXES):
+        try:
+            box.close()
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_live_sandboxes)
 
 
 def data_dir(plugin_path: str) -> str:
@@ -45,6 +63,7 @@ class SandboxedPlugin:
         self._proc = None
         self._replies = None
         self._next_id = 0
+        _LIVE_SANDBOXES.add(self)
         self.manifest = self._start()
 
     def _command(self) -> list:
@@ -73,16 +92,22 @@ class SandboxedPlugin:
 
     @staticmethod
     def _read_replies(proc, replies):
-        for line in proc.stdout:
-            try:
-                replies.put(json.loads(line))
-            except ValueError:
-                continue
+        try:
+            for line in proc.stdout:
+                try:
+                    replies.put(json.loads(line))
+                except ValueError:
+                    continue
+        except (ValueError, OSError):
+            pass
         replies.put(None)  # process ended
 
     def _forward_log(self, proc):
-        for line in proc.stderr:
-            print(f"[plugin {self.name}] {line.rstrip()}")
+        try:
+            for line in proc.stderr:
+                print(f"[plugin {self.name}] {line.rstrip()}")
+        except (ValueError, OSError):
+            pass
 
     def _wait(self, timeout):
         try:
@@ -119,8 +144,23 @@ class SandboxedPlugin:
 
     def close(self):
         proc, self._proc = self._proc, None
-        if proc is not None and proc.poll() is None:
-            proc.kill()
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
 
 
 # ---- the add-on's side (runs in the child process) ----
@@ -145,23 +185,35 @@ def install_guard(permissions, plugin_path: str) -> None:
     """Refuse what the add-on didn't ask for. Audit hooks can't be removed once added."""
     perms = set(permissions)
     own_data = os.path.realpath(data_dir(plugin_path))
+    own_plugin = os.path.realpath(plugin_path)
     code_roots = {os.path.realpath(p) for p in (
         sys.prefix, sys.base_prefix, sys.exec_prefix, getattr(sys, "_MEIPASS", ""),
         *[p for p in sys.path if "site-packages" in p or "dist-packages" in p],
     ) if p}
-    readable = code_roots | {os.path.realpath(os.path.dirname(os.path.abspath(plugin_path))), own_data}
+    readable = code_roots | {own_plugin, own_data}
 
     def refuse(what):
         raise PermissionError(f"this add-on didn't ask for permission to {what}")
 
     def hook(event, args):
-        if event in ("socket.connect", "socket.getaddrinfo", "socket.sendto") and "network" not in perms:
+        if event in ("socket.connect", "socket.getaddrinfo", "socket.sendto", "socket.bind", "socket.sendmsg") and "network" not in perms:
             refuse("use the internet")
         if event in ("subprocess.Popen", "os.system", "os.exec", "os.spawn", "os.posix_spawn",
                      "os.startfile", "os.fork") and "shell" not in perms:
             refuse("run programs")
-        if event.startswith("ctypes.") and not perms & _DEVICE_PERMISSIONS:
-            refuse("run native code")
+        if event.startswith("winreg.") and "shell" not in perms:
+            refuse("access the Windows registry")
+        if event.startswith("ctypes."):
+            if not perms & _DEVICE_PERMISSIONS:
+                refuse("run native code")
+            if event == "ctypes.dlopen" and args and isinstance(args[0], (str, bytes, os.PathLike)):
+                lib = os.fsdecode(args[0]).lower()
+                if any(marker in lib for marker in _KEYRING_DLL_MARKERS):
+                    refuse("access OS credentials")
+            if event == "ctypes.dlsym" and len(args) > 1 and isinstance(args[1], (str, bytes)):
+                sym = args[1].decode("utf-8", errors="ignore").lower() if isinstance(args[1], bytes) else args[1].lower()
+                if any(marker in sym for marker in _KEYRING_SYM_MARKERS):
+                    refuse("access OS credentials")
         if "files" in perms:
             return
         if event == "open" and args and not isinstance(args[0], int):
@@ -169,7 +221,10 @@ def install_guard(permissions, plugin_path: str) -> None:
             writing = _is_write(args[1] if len(args) > 1 else None, args[2] if len(args) > 2 else None)
             if not _inside(path, {own_data} if writing else readable):
                 refuse(("change " if writing else "read ") + path)
-        if event in ("os.remove", "os.rename", "os.rmdir", "os.mkdir", "shutil.rmtree", "shutil.move"):
+        if event in ("os.listdir", "os.scandir") and args and isinstance(args[0], (str, bytes, os.PathLike)):
+            if not _inside(os.fsdecode(args[0]), readable):
+                refuse("list " + os.fsdecode(args[0]))
+        if event in ("os.remove", "os.rename", "os.rmdir", "os.mkdir", "os.truncate", "shutil.rmtree", "shutil.move"):
             if not all(_inside(os.fsdecode(a), {own_data}) for a in args[:2] if isinstance(a, (str, bytes, os.PathLike))):
                 refuse("change files")
 
