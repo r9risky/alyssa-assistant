@@ -68,43 +68,67 @@ def _notify_partial_transcript_hooks(text: str):
             print(f"(Partial transcript hook error: {e})")
 
 
+class _TurnBusyError(RuntimeError):
+    """Raised when another thread already owns the single realtime STT turn."""
+
+
 class _RealtimeSTT:
     """One persistent ElevenLabs Scribe socket shared across microphone turns."""
 
     def __init__(self):
         self._connection = None
+        self._config_key = None
         self._connection_lock = threading.Lock()
+        self._turn_lock = threading.Lock()
+        self._turn_owner = None
         self._results = queue.Queue()
         self._partial = ""
 
+    def _current_config_key(self):
+        return (
+            getattr(config, "ELEVENLABS_API_KEY", ""),
+            getattr(config, "STT_REALTIME_MODEL", "scribe_v2_realtime"),
+            int(getattr(config, "SAMPLE_RATE", 16000)),
+            getattr(config, "STT_LANGUAGE", "en"),
+        )
+
     def _connect(self):
-        if self._connection is not None:
-            return self._connection
-        api_key = getattr(config, "ELEVENLABS_API_KEY", "")
+        api_key, model_id, sample_rate, language = self._current_config_key()
+        desired_key = (api_key, model_id, sample_rate, language)
         if not api_key or websocket_connect is None:
             raise RuntimeError("realtime STT is not configured")
         params = urlencode(
             {
-                "model_id": getattr(config, "STT_REALTIME_MODEL", "scribe_v2_realtime"),
-                "audio_format": f"pcm_{config.SAMPLE_RATE}",
-                "language_code": getattr(config, "STT_LANGUAGE", "en"),
+                "model_id": model_id,
+                "audio_format": f"pcm_{sample_rate}",
+                "language_code": language,
                 "commit_strategy": "manual",
             }
         )
         url = f"wss://api.elevenlabs.io/v1/speech-to-text/realtime?{params}"
+        stale = None
         with self._connection_lock:
-            if self._connection is None:
-                self._connection = websocket_connect(
-                    url,
-                    additional_headers={"xi-api-key": api_key},
-                    open_timeout=5,
-                    close_timeout=1,
-                )
-                threading.Thread(target=self._receive, daemon=True).start()
-        return self._connection
+            if self._connection is not None and self._config_key == desired_key:
+                return self._connection
+            if self._connection is not None:
+                stale, self._connection, self._config_key = self._connection, None, None
+            connection = websocket_connect(
+                url,
+                additional_headers={"xi-api-key": api_key},
+                open_timeout=5,
+                close_timeout=1,
+            )
+            self._connection = connection
+            self._config_key = desired_key
+            threading.Thread(target=self._receive, args=(connection,), daemon=True).start()
+        if stale is not None:
+            try:
+                stale.close()
+            except Exception:
+                pass
+        return connection
 
-    def _receive(self):
-        connection = self._connection
+    def _receive(self, connection):
         try:
             for raw in connection:
                 event = json.loads(raw)
@@ -124,15 +148,31 @@ class _RealtimeSTT:
             with self._connection_lock:
                 if self._connection is connection:
                     self._connection = None
+                    self._config_key = None
 
     def begin_turn(self):
-        while True:
+        if not self._turn_lock.acquire(blocking=False):
+            raise _TurnBusyError("realtime STT turn already active")
+        self._turn_owner = threading.get_ident()
+        try:
+            while True:
+                try:
+                    self._results.get_nowait()
+                except queue.Empty:
+                    break
+            self._partial = ""
+            self._connect()
+        except Exception:
+            self._release_turn()
+            raise
+
+    def _release_turn(self):
+        if self._turn_owner is not None:
+            self._turn_owner = None
             try:
-                self._results.get_nowait()
-            except queue.Empty:
-                break
-        self._partial = ""
-        self._connect()
+                self._turn_lock.release()
+            except RuntimeError:
+                pass
 
     def send(self, pcm_bytes: bytes):
         self._connect().send(
@@ -145,27 +185,31 @@ class _RealtimeSTT:
         )
 
     def finish(self) -> str:
-        # Commit with 100 ms of silence so even very short commands finalize.
-        silence = bytes(int(config.SAMPLE_RATE * 0.1) * 2)
-        self._connect().send(
-            json.dumps(
-                {
-                    "message_type": "input_audio_chunk",
-                    "audio_base_64": base64.b64encode(silence).decode("ascii"),
-                    "commit": True,
-                }
+        try:
+            # Commit with 100 ms of silence so even very short commands finalize.
+            silence = bytes(int(config.SAMPLE_RATE * 0.1) * 2)
+            self._connect().send(
+                json.dumps(
+                    {
+                        "message_type": "input_audio_chunk",
+                        "audio_base_64": base64.b64encode(silence).decode("ascii"),
+                        "commit": True,
+                    }
+                )
             )
-        )
-        result = self._results.get(
-            timeout=max(0.1, float(getattr(config, "STT_FINAL_TIMEOUT_SECONDS", 2.0)))
-        )
-        if isinstance(result, Exception):
-            raise result
-        return _apply_vocabulary_corrections(result.strip())
+            result = self._results.get(
+                timeout=max(0.1, float(getattr(config, "STT_FINAL_TIMEOUT_SECONDS", 2.0)))
+            )
+            if isinstance(result, Exception):
+                raise result
+            return _apply_vocabulary_corrections(result.strip())
+        finally:
+            self._release_turn()
 
     def disconnect(self):
         with self._connection_lock:
-            connection, self._connection = self._connection, None
+            connection, self._connection, self._config_key = self._connection, None, None
+        self._release_turn()
         if connection is not None:
             try:
                 connection.close()
@@ -177,16 +221,18 @@ _realtime_stt = _RealtimeSTT()
 
 
 def start_streaming():
-    """Return the pre-warmed realtime STT stream, or None for local Whisper."""
+    """Return the pre-warmed realtime STT stream when explicitly configured, or None."""
     provider = str(getattr(config, "STT_PROVIDER", "local")).lower()
-    enabled = provider == "elevenlabs_realtime" or (
-        provider == "auto" and bool(getattr(config, "ELEVENLABS_API_KEY", ""))
-    )
+    # Never silently switch STT_PROVIDER="auto" onto paid ElevenLabs Scribe just
+    # because ELEVENLABS_API_KEY was set for TTS.
+    enabled = provider == "elevenlabs_realtime" and bool(getattr(config, "ELEVENLABS_API_KEY", ""))
     if not enabled or websocket_connect is None:
         return None
     try:
         _realtime_stt.begin_turn()
         return _realtime_stt
+    except _TurnBusyError:
+        return None
     except Exception as exc:
         print(f"(realtime STT unavailable, using local Whisper: {exc})")
         _realtime_stt.disconnect()
@@ -420,7 +466,11 @@ def preload():
     Idempotent — only the first load does anything. Returns a friendly error
     message if the model couldn't load (e.g. offline on first run), else None;
     the next transcription retries the load."""
-    if start_streaming() is not None:
+    stream = start_streaming()
+    if stream is not None:
+        release = getattr(stream, "_release_turn", None)
+        if callable(release):
+            release()
         return None
     try:
         _get_model()

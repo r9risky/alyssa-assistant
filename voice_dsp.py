@@ -389,3 +389,10 @@ def play_typing_blip():
             _typing_blip_sound.play()
     except Exception as e:
         startup_logging.warn_once("typing blip", e)
+
+
+def invalidate_sound_cache() -> None:
+    """Drop cached pygame Sound handles after pygame.mixer.quit()/reinit."""
+    global _typing_blip_sound
+    with _typing_blip_lock:
+        _typing_blip_sound = None

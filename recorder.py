@@ -47,22 +47,13 @@ class VoiceActivityDetector:
 
     def _try_init_silero(self):
         try:
-            import onnxruntime as ort
             candidates = [
                 os.path.join(_BASE_DIR, "assets", "silero_vad.onnx"),
                 os.path.join(os.path.dirname(__file__), "assets", "silero_vad.onnx"),
             ]
             model_path = next((p for p in candidates if os.path.exists(p)), None)
             if model_path is not None:
-                opts = ort.SessionOptions()
-                opts.inter_op_num_threads = 1
-                opts.intra_op_num_threads = 1
-                opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-                self._session = ort.InferenceSession(
-                    model_path,
-                    sess_options=opts,
-                    providers=["CPUExecutionProvider"],
-                )
+                self._session = _get_cached_silero_session(model_path)
                 self.engine = "silero"
         except Exception:
             self.engine = "webrtc"
@@ -133,17 +124,60 @@ class VoiceActivityDetector:
         return self._webrtc_vad.is_speech(pcm_bytes[:usable_bytes], self.sample_rate)
 
 
+_silero_session_lock = threading.Lock()
+_silero_session_cache = None
+_silero_session_path = None
+
+
+def _get_cached_silero_session(model_path: str):
+    global _silero_session_cache, _silero_session_path
+    with _silero_session_lock:
+        if _silero_session_cache is not None and _silero_session_path == model_path:
+            return _silero_session_cache
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.inter_op_num_threads = 1
+        opts.intra_op_num_threads = 1
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        session = ort.InferenceSession(
+            model_path,
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
+        _silero_session_cache = session
+        _silero_session_path = model_path
+        return session
+
+
+class _SileroSessionMixin:
+    pass
+
+
 # Extra wait past MAX_RECORD_SECONDS before treating a mic read as hung.
 _WATCHDOG_GRACE_SECONDS = 5.0
 
 # Serializes PortAudio re-init across reaper threads (see _reap_and_recover).
 _recovery_lock = threading.Lock()
 
-# Open InputStream count across all threads. A stalled worker's stream
-# stays counted until stream.read() returns. _reap_and_recover waits for
-# zero before resetting PortAudio.
+# Open PortAudio stream count (input + output) across all threads. A stalled worker's
+# stream stays counted until closed. _reap_and_recover / _rescan_portaudio_if_idle
+# wait for zero before calling sd._terminate().
 _active_streams = 0
 _active_streams_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def track_portaudio_stream():
+    """Increment _active_streams before creating a PortAudio stream and decrement after close."""
+    global _active_streams
+    with _active_streams_lock:
+        _active_streams += 1
+    try:
+        yield
+    finally:
+        with _active_streams_lock:
+            _active_streams = max(0, _active_streams - 1)
 
 
 # First lookup only: retry the configured mic for this long (USB/BT may
@@ -158,7 +192,7 @@ _last_rescan = 0.0
 
 def _rescan_portaudio_if_idle(force: bool = False) -> bool:
     """Reset PortAudio so it sees devices plugged in since startup. Only while no
-    input stream is open: resetting under a live stream gave "Invalid stream pointer"
+    input or output stream is open: resetting under a live stream gave 'Invalid stream pointer'
     errors and could hang the mic for good. At most once per 30s unless forced."""
     global _last_rescan
     now = time.monotonic()
@@ -366,55 +400,50 @@ def _open_stream(allow_rescan: bool = True, **kwargs):
         else req_channels
     )
 
-    stream = None
-    try:
-        stream = sd.InputStream(**kwargs)
-    except Exception as e_initial:
-        last_exc = e_initial
-        # Try stereo @ requested sample rate
-        if req_channels == 1:
-            try:
-                stereo_kwargs = dict(kwargs)
-                stereo_kwargs["channels"] = 2
-                raw = sd.InputStream(**stereo_kwargs)
-                stream = _DownmixingStream(raw)
-            except Exception as e:
-                last_exc = e
-
-        # Try multi-channel @ requested sample rate
-        if stream is None and native_channels > 2:
-            try:
-                multi_kwargs = dict(kwargs)
-                multi_kwargs["channels"] = native_channels
-                raw = sd.InputStream(**multi_kwargs)
-                stream = _DownmixingStream(raw)
-            except Exception as e:
-                last_exc = e
-
-        # Try native hardware sample rate (e.g. 48000 or 44100 Hz on WASAPI / Bluetooth)
-        if stream is None and native_rate != req_rate:
-            for ch in [req_channels, min(2, max(1, native_channels)), native_channels]:
+    with track_portaudio_stream():
+        stream = None
+        try:
+            stream = sd.InputStream(**kwargs)
+        except Exception as e_initial:
+            last_exc = e_initial
+            # Try stereo @ requested sample rate
+            if req_channels == 1:
                 try:
-                    resamp_kwargs = dict(kwargs)
-                    resamp_kwargs["samplerate"] = native_rate
-                    resamp_kwargs["channels"] = ch
-                    raw = sd.InputStream(**resamp_kwargs)
-                    stream = _ResamplingStream(raw, in_rate=native_rate, out_rate=req_rate)
-                    break
+                    stereo_kwargs = dict(kwargs)
+                    stereo_kwargs["channels"] = 2
+                    raw = sd.InputStream(**stereo_kwargs)
+                    stream = _DownmixingStream(raw)
                 except Exception as e:
                     last_exc = e
 
-        if stream is None:
-            raise last_exc
+            # Try multi-channel @ requested sample rate
+            if stream is None and native_channels > 2:
+                try:
+                    multi_kwargs = dict(kwargs)
+                    multi_kwargs["channels"] = native_channels
+                    raw = sd.InputStream(**multi_kwargs)
+                    stream = _DownmixingStream(raw)
+                except Exception as e:
+                    last_exc = e
 
-    with stream as s:
-        with _active_streams_lock:
-            _active_streams += 1
-        try:
+            # Try native hardware sample rate (e.g. 48000 or 44100 Hz on WASAPI / Bluetooth)
+            if stream is None and native_rate != req_rate:
+                for ch in [req_channels, min(2, max(1, native_channels)), native_channels]:
+                    try:
+                        resamp_kwargs = dict(kwargs)
+                        resamp_kwargs["samplerate"] = native_rate
+                        resamp_kwargs["channels"] = ch
+                        raw = sd.InputStream(**resamp_kwargs)
+                        stream = _ResamplingStream(raw, in_rate=native_rate, out_rate=req_rate)
+                        break
+                    except Exception as e:
+                        last_exc = e
+
+            if stream is None:
+                raise last_exc
+
+        with stream as s:
             yield s
-        finally:
-            with _active_streams_lock:
-                _active_streams -= 1
 
 
 _last_wake_word_triggered = False

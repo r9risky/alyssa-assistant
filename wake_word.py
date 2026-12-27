@@ -300,3 +300,10 @@ def get_wake_word_detector() -> WakeWordDetector:
 
 def play_wake_chime():
     get_wake_word_detector().play_chime()
+
+
+def invalidate_sound_cache() -> None:
+    """Drop cached pygame Sound handle after pygame.mixer.quit()/reinit."""
+    with _detector_lock:
+        if _detector_instance is not None:
+            _detector_instance._chime_sound = None
