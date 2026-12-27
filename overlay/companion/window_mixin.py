@@ -13,10 +13,13 @@ class WindowMixin:
             return False
         try:
             import ctypes
+            import win32_utils
+
+            user32 = win32_utils.configure_user32(ctypes.windll.user32)
             hwnd = int(window.winId())
-            insert_after = -1 if on else -2  # HWND_TOPMOST / HWND_NOTOPMOST
+            insert_after = win32_utils.HWND_TOPMOST if on else win32_utils.HWND_NOTOPMOST
             flags = 0x0001 | 0x0002 | 0x0010 | 0x0200  # NOSIZE|NOMOVE|NOACTIVATE|NOOWNERZORDER
-            return bool(ctypes.windll.user32.SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags))
+            return bool(user32.SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags))
         except Exception:
             return False
 

@@ -1,6 +1,7 @@
 """Terminate apps, list heavy processes, clean TEMP, empty Recycle Bin."""
 import ctypes
 import os
+import sys
 
 try:
     import psutil
@@ -8,11 +9,20 @@ except ImportError:
     psutil = None
 
 import actions
+import win32_utils
 
-_shell32 = ctypes.windll.shell32 if os.name == "nt" else None
+_shell32 = win32_utils.configure_shell32(ctypes.windll.shell32) if os.name == "nt" else None
 SHERB_NOCONFIRMATION = 0x00000001
 SHERB_NOPROGRESSUI = 0x00000002
 SHERB_NOSOUND = 0x00000004
+
+# Critical OS processes and Alyssa herself must never be terminated by kill_process.
+_PROTECTED_PROCESS_STEMS = frozenset({
+    "system", "idle", "system idle process", "registry", "smss", "csrss",
+    "wininit", "winlogon", "services", "lsass", "lsaiso", "svchost",
+    "dwm", "explorer", "fontdrvhost", "sihost", "ntoskrnl",
+    "memory compression", "audiodg", "alyssa",
+})
 
 
 def _confirmation_result(name: str, description: str, arguments: dict, confirmed: bool):
@@ -38,21 +48,45 @@ def kill_process(app_name: str, confirmed: bool = False) -> str:
     target = app_name.strip().lower()
     if target.endswith(".exe"):
         target = target[:-4]
+    if len(target) < 2:
+        return "Please give a more specific process or app name (at least 2 characters)."
+    if target in _PROTECTED_PROCESS_STEMS:
+        return f"I won't terminate critical process '{app_name}'."
 
+    own_pid = os.getpid()
     matching = []
+    skipped_protected = False
     for proc in psutil.process_iter(['pid', 'name']):
         try:
+            if proc.pid == own_pid:
+                continue
             name = (proc.info['name'] or '').lower()
             stem = name[:-4] if name.endswith(".exe") else name
-            if target == stem or target in stem or stem in target:
-                matching.append(proc)
+            if not stem:
+                continue
+            is_match = (target == stem) or (len(target) >= 3 and target in stem)
+            if not is_match:
+                continue
+            if stem in _PROTECTED_PROCESS_STEMS:
+                skipped_protected = True
+                continue
+            matching.append(proc)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
 
     if not matching:
+        if skipped_protected:
+            return f"I won't terminate critical system processes matching '{app_name}'."
         return f"I couldn't find any running process matching '{app_name}'."
 
-    proc_summary = f"process '{matching[0].info['name']}' (PID {matching[0].pid})" if len(matching) == 1 else f"{len(matching)} process instances of '{target}'"
+    distinct_names = sorted({proc.info.get('name') or target for proc in matching})
+    if len(matching) == 1:
+        proc_summary = f"process '{matching[0].info['name']}' (PID {matching[0].pid})"
+    else:
+        names_preview = ", ".join(distinct_names[:5])
+        if len(distinct_names) > 5:
+            names_preview += f", +{len(distinct_names) - 5} more"
+        proc_summary = f"{len(matching)} process instance(s) ({names_preview})"
 
     confirmation = _confirmation_result(
         "kill_process", f"terminate {proc_summary}", {"app_name": app_name}, confirmed
@@ -123,12 +157,24 @@ def get_heavy_processes(sort_by: str = "memory", top_n: int = 5) -> str:
     return "\n".join(lines)
 
 
+def _is_within_dir(path: str, parent: str) -> bool:
+    try:
+        return os.path.commonpath([os.path.realpath(path), os.path.realpath(parent)]) == os.path.realpath(parent)
+    except ValueError:
+        return False
+
+
 def clean_temp_files(confirmed: bool = False) -> str:
     """Cleans temporary files from system TEMP directories."""
     temp_dirs = []
+    seen_real = set()
     for var in ["TEMP", "TMP"]:
         val = os.environ.get(var)
-        if val and os.path.isdir(val) and val not in temp_dirs:
+        if not val or not os.path.isdir(val):
+            continue
+        real = os.path.normcase(os.path.realpath(val))
+        if real not in seen_real:
+            seen_real.add(real)
             temp_dirs.append(val)
 
     confirmation = _confirmation_result(
@@ -140,14 +186,25 @@ def clean_temp_files(confirmed: bool = False) -> str:
     if confirmation:
         return confirmation
 
+    meipass = getattr(sys, "_MEIPASS", None)
     bytes_freed = 0
     files_deleted = 0
     errors = 0
 
     for temp_dir in temp_dirs:
-        for root, dirs, files in os.walk(temp_dir):
+        for root, dirs, files in os.walk(temp_dir, followlinks=False):
+            # Never recurse into symlinks or PyInstaller's live extraction folder.
+            dirs[:] = [
+                d for d in dirs
+                if not os.path.islink(os.path.join(root, d))
+                and not (meipass and _is_within_dir(os.path.join(root, d), meipass))
+            ]
+            if meipass and _is_within_dir(root, meipass):
+                continue
             for file in files:
                 file_path = os.path.join(root, file)
+                if os.path.islink(file_path):
+                    continue
                 try:
                     size = os.path.getsize(file_path)
                     os.remove(file_path)
@@ -177,8 +234,9 @@ def empty_recycle_bin(confirmed: bool = False) -> str:
         return confirmation
 
     try:
+        win32_utils.configure_shell32(_shell32)
         flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND
-        res = _shell32.SHEmptyRecycleBinW(None, None, flags)
+        res = int(_shell32.SHEmptyRecycleBinW(None, None, flags)) & 0xFFFFFFFF
         if res == 0:
             return "Recycle Bin emptied successfully."
         elif res == 0x80004005:  # E_FAIL, often already empty

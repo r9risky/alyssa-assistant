@@ -27,9 +27,12 @@ class SettingsMixin:
                 if sys.platform == "win32":
                     try:
                         import ctypes
+                        import win32_utils
+
+                        user32 = win32_utils.configure_user32(ctypes.windll.user32)
                         hwnd = int(existing.winId())
-                        ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                        ctypes.windll.user32.SetForegroundWindow(hwnd)
+                        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                        user32.SetForegroundWindow(hwnd)
                     except Exception:
                         pass
                 if focus_gemini:

@@ -113,11 +113,12 @@ def _find_windows_terminal_hwnd():
 
         import ctypes
         from ctypes import wintypes
+        import win32_utils
 
-        user32 = ctypes.windll.user32
+        user32 = win32_utils.configure_user32(ctypes.windll.user32)
         found = []
 
-        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        @win32_utils.WNDENUMPROC
         def _enum_proc(hwnd, _lparam):
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -146,17 +147,11 @@ def _set_console_visible(visible: bool):
         return
     try:
         import ctypes
-        from ctypes import wintypes
+        import win32_utils
 
         global _console_window_handle
-        kernel32 = ctypes.windll.kernel32
-        user32 = ctypes.windll.user32
-        kernel32.GetConsoleWindow.restype = wintypes.HWND
-        user32.GetForegroundWindow.restype = wintypes.HWND
-        user32.IsWindow.argtypes = [wintypes.HWND]
-        user32.IsWindowVisible.argtypes = [wintypes.HWND]
-        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-        user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+        kernel32 = win32_utils.configure_kernel32(ctypes.windll.kernel32)
+        user32 = win32_utils.configure_user32(ctypes.windll.user32)
 
         console_hwnd = kernel32.GetConsoleWindow()
         if not console_hwnd:
@@ -194,10 +189,14 @@ def _close_parent_console():
         return
     try:
         import ctypes
-        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        import win32_utils
+
+        kernel32 = win32_utils.configure_kernel32(ctypes.windll.kernel32)
+        user32 = win32_utils.configure_user32(ctypes.windll.user32)
+        hwnd = kernel32.GetConsoleWindow()
         if hwnd:
             WM_CLOSE = 0x0010
-            ctypes.windll.user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
     except Exception:
         pass  # best-effort - never let this stop Alyssa from quitting
 

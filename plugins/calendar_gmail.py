@@ -12,6 +12,7 @@ import datetime
 import json
 import os
 import sys
+import threading
 import webbrowser
 
 import credential_store
@@ -64,7 +65,16 @@ _NO_CREDENTIALS_MSG = (
     "for you right away so you can connect your calendar and email."
 )
 
-_service_cache = {}
+# googleapiclient uses httplib2 which is not thread-safe; cache per thread.
+_thread_services = threading.local()
+
+
+def _service_cache_for_thread() -> dict:
+    cache = getattr(_thread_services, "cache", None)
+    if cache is None:
+        cache = {}
+        _thread_services.cache = cache
+    return cache
 
 
 def _remove_legacy_token_file() -> None:
@@ -135,7 +145,7 @@ def _find_credentials_path():
     return None
 
 
-def _get_credentials():
+def _get_credentials(*, interactive: bool = True):
     if not _GOOGLE_LIBS_AVAILABLE or not Credentials or not InstalledAppFlow or not Request:
         return None
 
@@ -158,7 +168,7 @@ def _get_credentials():
                 creds = None
 
         if not creds:
-            if credentials_path is None:
+            if not interactive or credentials_path is None:
                 return None
             try:
                 flow = InstalledAppFlow.from_client_secrets_file(credentials_path, _SCOPES)
@@ -171,18 +181,19 @@ def _get_credentials():
     return creds
 
 
-def _get_service(name: str, version: str):
-    """Cached Google API client; building hits the discovery endpoint."""
+def _get_service(name: str, version: str, *, interactive: bool = True):
+    """Per-thread cached Google API client; building hits the discovery endpoint."""
     key = f"{name}:{version}"
-    if key in _service_cache:
-        return _service_cache[key]
+    cache = _service_cache_for_thread()
+    if key in cache:
+        return cache[key]
     if not build or not _GOOGLE_LIBS_AVAILABLE:
         return None
-    creds = _get_credentials()
+    creds = _get_credentials(interactive=interactive)
     if creds is None:
         return None
     service = build(name, version, credentials=creds)
-    _service_cache[key] = service
+    cache[key] = service
     return service
 
 
@@ -206,8 +217,10 @@ def _availability_check():
     return None
 
 
-def _fetch_upcoming_events(max_results: int = 5):
-    service = _get_service("calendar", "v3")
+def _fetch_upcoming_events(max_results: int = 5, *, interactive: bool = True):
+    service = _get_service("calendar", "v3", interactive=interactive)
+    if service is None:
+        return None
     now = datetime.datetime.utcnow().isoformat() + "Z"
     result = (
         service.events()
@@ -244,6 +257,8 @@ def get_next_meeting() -> str:
         events = _fetch_upcoming_events(max_results=1)
     except Exception as e:
         return f"I couldn't reach Google Calendar just now - {e}"
+    if events is None:
+        return _NO_CREDENTIALS_MSG
     if not events:
         return "You don't have anything else on your calendar."
     event = events[0]
@@ -266,6 +281,8 @@ def get_todays_schedule() -> str:
         events = _fetch_upcoming_events(max_results=15)
     except Exception as e:
         return f"I couldn't reach Google Calendar just now - {e}"
+    if events is None:
+        return _NO_CREDENTIALS_MSG
     today = datetime.datetime.now().astimezone().date()
     todays = []
     for event in events:
@@ -290,6 +307,8 @@ def check_important_emails(max_results: int = 5) -> str:
         return error
     try:
         service = _get_service("gmail", "v1")
+        if service is None:
+            return _NO_CREDENTIALS_MSG
         result = (
             service.users()
             .messages()
@@ -324,9 +343,11 @@ def check_watch():
     if _availability_check():
         return None  # not set up: stay silent
     try:
-        events = _fetch_upcoming_events(max_results=5)
+        events = _fetch_upcoming_events(max_results=5, interactive=False)
     except Exception:
         return None  # don't alert on fetch errors
+    if not events:
+        return None
 
     now = datetime.datetime.now().astimezone()
     for event in events:

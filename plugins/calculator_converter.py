@@ -4,6 +4,32 @@ import math
 import re
 
 
+_MAX_EXPRESSION_LENGTH = 500
+_MAX_AST_NODES = 128
+_MAX_POW_BASE = 1e6
+_MAX_POW_EXP = 1000
+_MAX_LOG10_MAGNITUDE = 300.0
+
+
+def _safe_pow(a, b):
+    if isinstance(a, bool) or isinstance(b, bool):
+        raise ValueError("Boolean operands are not supported.")
+    if abs(b) > _MAX_POW_EXP:
+        raise ValueError("Exponent is too large.")
+    abs_a = abs(a)
+    if abs_a > _MAX_POW_BASE and abs(b) > 2:
+        raise ValueError("Power base is too large.")
+    if abs_a > 1 and b > 0:
+        if b * math.log10(abs_a) > _MAX_LOG10_MAGNITUDE:
+            raise ValueError("Result of exponentiation is too large.")
+    result = a ** b
+    if isinstance(result, complex):
+        raise ValueError("Complex results are not supported.")
+    if isinstance(result, float) and not math.isfinite(result):
+        raise ValueError("Result is out of numeric range.")
+    return result
+
+
 # AST eval of allowlisted ops/functions only (no arbitrary code).
 _ALLOWED_OPERATORS = {
     ast.Add: lambda a, b: a + b,
@@ -12,7 +38,7 @@ _ALLOWED_OPERATORS = {
     ast.Div: lambda a, b: a / b,
     ast.FloorDiv: lambda a, b: a // b,
     ast.Mod: lambda a, b: a % b,
-    ast.Pow: lambda a, b: a ** b,
+    ast.Pow: _safe_pow,
     ast.UAdd: lambda a: +a,
     ast.USub: lambda a: -a,
 }
@@ -37,6 +63,8 @@ _ALLOWED_CONSTANTS = {
 
 def _eval_node(node):
     if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            raise ValueError(f"Unsupported constant value: {node.value}")
         if isinstance(node.value, (int, float)):
             return node.value
         raise ValueError(f"Unsupported constant value: {node.value}")
@@ -62,6 +90,8 @@ def _eval_node(node):
         if isinstance(node.func, ast.Name):
             func_name = node.func.id.lower()
             if func_name in _ALLOWED_FUNCTIONS:
+                if node.keywords:
+                    raise ValueError("Keyword arguments are not supported")
                 args = [_eval_node(arg) for arg in node.args]
                 return _ALLOWED_FUNCTIONS[func_name](*args)
         raise ValueError("Unsupported function call")
@@ -70,16 +100,24 @@ def _eval_node(node):
 
 def calculate_math(expression: str) -> str:
     """Evaluates a mathematical expression safely."""
-    if not expression or not expression.strip():
+    if not isinstance(expression, str) or not expression.strip():
         return "Please provide a mathematical expression to calculate."
 
     cleaned = expression.strip()
+    if len(cleaned) > _MAX_EXPRESSION_LENGTH:
+        return "Couldn't calculate that expression: expression is too long."
+
     pct_match = re.match(r"^([\d.]+)\s*%\s*of\s*([\d.]+)$", cleaned, re.IGNORECASE)
     if pct_match:
-        pct = float(pct_match.group(1))
-        val = float(pct_match.group(2))
-        res = (pct / 100.0) * val
-        return f"{pct:g}% of {val:g} is {res:g}."
+        try:
+            pct = float(pct_match.group(1))
+            val = float(pct_match.group(2))
+            if not (math.isfinite(pct) and math.isfinite(val)):
+                raise ValueError("Out of numeric range.")
+            res = (pct / 100.0) * val
+            return f"{pct:g}% of {val:g} is {res:g}."
+        except ValueError as e:
+            return f"Couldn't calculate '{expression}': {e}"
 
     cleaned = re.sub(r"\bx\b", "*", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\btimes\b", "*", cleaned, flags=re.IGNORECASE)
@@ -89,9 +127,14 @@ def calculate_math(expression: str) -> str:
 
     try:
         parsed = ast.parse(cleaned, mode='eval')
+        if sum(1 for _ in ast.walk(parsed)) > _MAX_AST_NODES:
+            raise ValueError("Expression is too complex.")
         result = _eval_node(parsed.body)
-        if isinstance(result, float) and result.is_integer():
-            result = int(result)
+        if isinstance(result, float):
+            if not math.isfinite(result):
+                raise ValueError("Result is out of numeric range.")
+            if result.is_integer():
+                result = int(result)
         return f"{expression.strip()} = {result}"
     except Exception as e:
         return f"Couldn't calculate '{expression}': {e}"
@@ -122,8 +165,12 @@ _VOLUME_TO_LITERS.update({k + "s": v for k, v in list(_VOLUME_TO_LITERS.items())
 
 def convert_units(value: float, from_unit: str, to_unit: str) -> str:
     """Converts a value between measurement units."""
+    if isinstance(value, bool):
+        return f"Invalid number value: '{value}'."
     try:
         val = float(value)
+        if not math.isfinite(val):
+            raise ValueError("non-finite")
     except (ValueError, TypeError):
         return f"Invalid number value: '{value}'."
 

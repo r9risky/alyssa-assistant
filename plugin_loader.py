@@ -51,6 +51,8 @@ _pending_approvals = []
 _gui_panels = []
 # Add-ons that didn't ship with Alyssa run in their own process (plugin_sandbox).
 _sandboxes = []
+# In-process plugin modules from the most recent load_plugins() for reload teardown.
+_loaded_modules = []
 # handle_intent(cleaned, text) hooks: answer fixed phrases before any model call (no tokens).
 _intent_handlers = []
 
@@ -120,7 +122,15 @@ def load_plugins():
     """(functions, tools) merged from every .py in plugins/.
     functions: {name: callable}; tools: tool-schema dicts.
     Skip files starting with '_' (including __init__.py) — rename to disable."""
-    global _load_errors, _watchers, _gui_panels, _pending_approvals, _intent_handlers, _sandboxes
+    global _load_errors, _watchers, _gui_panels, _pending_approvals, _intent_handlers, _sandboxes, _loaded_modules
+    for prev_module in _loaded_modules:
+        unload_fn = getattr(prev_module, "on_unload", None)
+        if callable(unload_fn):
+            try:
+                unload_fn()
+            except Exception as e:
+                print(f"[plugins] Teardown error in {getattr(prev_module, '__name__', 'plugin')}: {e}")
+    _loaded_modules = []
     for sandbox in _sandboxes:  # a reload starts each add-on fresh
         sandbox.close()
     _sandboxes = []
@@ -164,6 +174,7 @@ def load_plugins():
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             _expose_as_plugins_package(filename[:-3], module)
+            _loaded_modules.append(module)
         except Exception as e:
             print(f"[plugins] Skipping '{filename}' - failed to load: {e}")
             _load_errors.append(f"'{filename}' failed to load: {e}")
