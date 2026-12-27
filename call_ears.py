@@ -129,7 +129,8 @@ class CallSession:
             self.last_speaker = speaker
             self.last_caption = text
             self.caption_time = time.time()
-        for cb in self._on_caption_callbacks:
+            callbacks = list(self._on_caption_callbacks)
+        for cb in callbacks:
             try:
                 cb(speaker, text)
             except Exception as e:
@@ -140,26 +141,54 @@ class CallSession:
             self.level_you = max(0.0, min(1.0, float(you)))
             self.level_her = max(0.0, min(1.0, float(her)))
             self.level_call = max(0.0, min(1.0, float(call)))
-        for cb in self._on_levels_callbacks:
+            lvl_you, lvl_her, lvl_call = self.level_you, self.level_her, self.level_call
+            callbacks = list(self._on_levels_callbacks)
+        for cb in callbacks:
             try:
-                cb(self.level_you, self.level_her, self.level_call)
+                cb(lvl_you, lvl_her, lvl_call)
             except Exception as e:
                 startup_logging.warn_once("call levels listener", e)
 
     def add_state_listener(self, callback: Callable[[], None]):
-        if callback not in self._on_state_change:
-            self._on_state_change.append(callback)
+        with self._lock:
+            if callback not in self._on_state_change:
+                self._on_state_change.append(callback)
+
+    def remove_state_listener(self, callback: Callable[[], None]):
+        with self._lock:
+            try:
+                self._on_state_change.remove(callback)
+            except ValueError:
+                pass
 
     def add_caption_listener(self, callback: Callable[[str, str], None]):
-        if callback not in self._on_caption_callbacks:
-            self._on_caption_callbacks.append(callback)
+        with self._lock:
+            if callback not in self._on_caption_callbacks:
+                self._on_caption_callbacks.append(callback)
+
+    def remove_caption_listener(self, callback: Callable[[str, str], None]):
+        with self._lock:
+            try:
+                self._on_caption_callbacks.remove(callback)
+            except ValueError:
+                pass
 
     def add_levels_listener(self, callback: Callable[[float, float, float], None]):
-        if callback not in self._on_levels_callbacks:
-            self._on_levels_callbacks.append(callback)
+        with self._lock:
+            if callback not in self._on_levels_callbacks:
+                self._on_levels_callbacks.append(callback)
+
+    def remove_levels_listener(self, callback: Callable[[float, float, float], None]):
+        with self._lock:
+            try:
+                self._on_levels_callbacks.remove(callback)
+            except ValueError:
+                pass
 
     def _notify_state_change(self):
-        for cb in self._on_state_change:
+        with self._lock:
+            callbacks = list(self._on_state_change)
+        for cb in callbacks:
             try:
                 cb()
             except Exception as e:

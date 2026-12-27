@@ -16,24 +16,70 @@ else:
 
 SETTINGS_FILE = os.path.join(_BASE_DIR, "settings.json")
 
-_lock = threading.Lock()
+_lock = threading.RLock()
+
+_FALLBACK_SECRET_KEYS = frozenset({
+    "GEMINI_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "CUSTOM_API_KEY",
+    "ELEVENLABS_API_KEY",
+    "GROQ_API_KEY",
+    "SPOTIFY_CLIENT_ID",
+    "SPOTIFY_CLIENT_SECRET",
+    "YOUTUBE_API_KEY",
+    "DISCORD_BOT_TOKEN",
+})
+
+
+def _secret_keys() -> frozenset[str]:
+    try:
+        import credential_store
+
+        return frozenset(credential_store.SECRET_ENV_VARS.keys())
+    except Exception:
+        return _FALLBACK_SECRET_KEYS
+
+
+def _read_settings(path: str, *, strict: bool = False) -> dict:
+    """Read and migrate settings.json under _lock.
+
+    When strict=True (used by save()), a missing file still returns {} so a new
+    file can be created, but transient I/O errors or corrupt JSON raise OSError
+    instead of silently falling back to {} and wiping existing user settings.
+    """
+    with _lock:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return {}
+        except OSError as e:
+            if strict:
+                raise
+            print(f"[settings] Ignoring {os.path.basename(path)} (using defaults): {e}")
+            return {}
+        except ValueError as e:
+            if strict:
+                raise OSError(
+                    f"Refusing to overwrite unreadable {os.path.basename(path)}: {e}"
+                ) from e
+            print(f"[settings] Ignoring {os.path.basename(path)} (using defaults): {e}")
+            return {}
+        if not isinstance(data, dict):
+            if strict:
+                raise OSError(
+                    f"Refusing to overwrite invalid {os.path.basename(path)} (not a JSON object)."
+                )
+            print(f"[settings] Ignoring {os.path.basename(path)} (not a JSON object); using defaults.")
+            return {}
+        return _migrate(data)
 
 
 def load(path: str | None = None) -> dict:
     """Saved settings, or {} if the file is missing or unreadable."""
     path = path or SETTINGS_FILE
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as e:
-        print(f"[settings] Ignoring {os.path.basename(path)} (using defaults): {e}")
-        return {}
-    if not isinstance(data, dict):
-        print(f"[settings] Ignoring {os.path.basename(path)} (not a JSON object); using defaults.")
-        return {}
-    return _migrate(data)
+    return _read_settings(path, strict=False)
 
 
 # Voice effects used to need a "DSP pipeline" switch hidden under Show advanced, so effects
@@ -75,10 +121,15 @@ def change(key: str, value) -> None:
 
 
 def save(updates: dict, path: str | None = None) -> None:
-    """Merge updates into settings.json atomically. Raises OSError on failure."""
+    """Merge updates into settings.json atomically. Raises OSError on I/O failure or ValueError on secret keys."""
+    bad_secrets = sorted(k for k in updates if k in _secret_keys())
+    if bad_secrets:
+        raise ValueError(
+            f"Refusing to save secret key(s) to settings.json: {', '.join(bad_secrets)}"
+        )
     path = path or SETTINGS_FILE
     with _lock:
-        data = load(path)
+        data = _read_settings(path, strict=True)
         data.update(updates)
         tmp_path = path + ".tmp"
         try:

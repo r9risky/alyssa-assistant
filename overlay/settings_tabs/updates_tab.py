@@ -141,10 +141,12 @@ class UpdatesTabMixin:
         self.update_status_label.setText("Checking GitHub for the latest release…")
 
         def _worker():
+            from ..widgets import safe_emit
+
             try:
-                self._update_checked_signal.emit(True, updater.check_latest(_BASE_DIR))
+                safe_emit(self, self._update_checked_signal, True, updater.check_latest(_BASE_DIR))
             except Exception as error:
-                self._update_checked_signal.emit(False, str(error))
+                safe_emit(self, self._update_checked_signal, False, str(error))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -231,11 +233,13 @@ class UpdatesTabMixin:
         )
 
         def _worker():
+            from ..widgets import safe_emit
+
             try:
                 version = updater.install_release(_BASE_DIR, release)
-                self._update_installed_signal.emit(True, version)
+                safe_emit(self, self._update_installed_signal, True, version)
             except Exception as error:
-                self._update_installed_signal.emit(False, str(error))
+                safe_emit(self, self._update_installed_signal, False, str(error))
 
         threading.Thread(target=_worker, daemon=True).start()
 

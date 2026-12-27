@@ -709,6 +709,10 @@ class AssistantTabMixin:
     # -- Credential & Verification Helpers ---------------------------------
 
     def _refresh_discord_status(self):
+        from ..widgets import is_qt_object_valid
+
+        if not is_qt_object_valid(self) or not is_qt_object_valid(getattr(self, "discord_status_label", None)):
+            return
         import discord_bot
 
         text = f"Bot: {discord_bot.status()}."
@@ -776,10 +780,14 @@ class AssistantTabMixin:
         ).start()
 
     def _verify_key(self, provider, verify, key):
+        from ..widgets import safe_emit
+
         result = verify(key)
         valid, message = result[:2]
-        self._key_verified_signal.emit(
-            provider, valid, message, result[2] if len(result) > 2 else []
+        safe_emit(
+            self,
+            self._key_verified_signal,
+            provider, valid, message, result[2] if len(result) > 2 else [],
         )
 
     def _on_key_verification_result(self, provider, valid, message, items):
@@ -853,8 +861,10 @@ class AssistantTabMixin:
         ).start()
 
     def _do_fetch_custom_models(self, base_url: str, key: str):
+        from ..widgets import safe_emit
+
         ok, message, models = _fetch_custom_openai_models(base_url, key)
-        self._custom_models_fetched_signal.emit(ok, message, models)
+        safe_emit(self, self._custom_models_fetched_signal, ok, message, models)
 
     def _on_custom_models_fetch_result(self, ok: bool, message: str, models: list):
         self._custom_fetch_models_btn.setEnabled(True)
@@ -903,8 +913,10 @@ class AssistantTabMixin:
         ).start()
 
     def _do_verify_spotify(self, client_id: str, client_secret: str):
+        from ..widgets import safe_emit
+
         valid, message = _verify_spotify_credentials(client_id, client_secret)
-        self._spotify_verified_signal.emit(valid, message)
+        safe_emit(self, self._spotify_verified_signal, valid, message)
 
     def _on_spotify_verify_result(self, valid: bool, message: str):
         self.spotify_client_secret_edit._verify_btn.setEnabled(True)
@@ -1040,6 +1052,7 @@ class AssistantTabMixin:
     def _gather_secret_updates(self, values=None) -> dict:
         """Changed secrets since open/last apply. Never patched into config.py; see credential_store.set_secret()."""
         values = values or self._gather_assistant_values()
+        allowed = getattr(self, "_credential_commit_names", None)
         originals = {
             "GEMINI_API_KEY": self._original_gemini_key,
             "OPENAI_API_KEY": self._original_openai_key,
@@ -1053,7 +1066,7 @@ class AssistantTabMixin:
         }
         return {
             key: values[key] for key in originals
-            if values[key] != originals[key]
+            if (allowed is None or key in allowed) and values[key] != originals[key]
         }
 
     def _update_strong_provider_visibility(self, *args):
@@ -1084,12 +1097,18 @@ class AssistantTabMixin:
         )
         self.tokens_today_label.setVisible(bool(used["calls"]))
 
+    _TRANSIENT_SETTINGS = frozenset({"CALL_MODE_ENABLED"})
+
     def _gather_assistant_updates(self, values=None) -> dict:
-        """Non-secret fields to save to settings.json. SECRET_ENV_VARS go through _gather_secret_updates()."""
+        """Non-secret persistent fields to save to settings.json.
+
+        SECRET_ENV_VARS go through _gather_secret_updates(); transient session flags
+        such as CALL_MODE_ENABLED apply only to the live session.
+        """
         values = self._gather_assistant_values() if values is None else values
         return {
             key: value for key, value in values.items()
-            if key not in credential_store.SECRET_ENV_VARS
+            if key not in credential_store.SECRET_ENV_VARS and key not in self._TRANSIENT_SETTINGS
         }
 
     def _apply_edge_volume_live(self, value: int):
@@ -1134,16 +1153,26 @@ class AssistantTabMixin:
 
         secret_updates = self._gather_secret_updates(values)
         if secret_updates:
+            session_secrets = getattr(self, "_session_secrets", None)
+            if session_secrets is None:
+                session_secrets = {}
+                self._session_secrets = session_secrets
             failed = [key for key, value in secret_updates.items() if not credential_store.set_secret(key, value)]
-            self._original_gemini_key = self.gemini_key_edit.text().strip() if "GEMINI_API_KEY" not in failed else self._original_gemini_key
-            self._original_openai_key = self.openai_key_edit.text().strip() if "OPENAI_API_KEY" not in failed else self._original_openai_key
-            self._original_anthropic_key = self.anthropic_key_edit.text().strip() if "ANTHROPIC_API_KEY" not in failed else self._original_anthropic_key
-            self._original_custom_key = self.custom_key_edit.text().strip() if "CUSTOM_API_KEY" not in failed else self._original_custom_key
-            self._original_elevenlabs_key = self.elevenlabs_key_edit.text().strip() if "ELEVENLABS_API_KEY" not in failed else self._original_elevenlabs_key
-            self._original_groq_key = self.groq_key_edit.text().strip() if "GROQ_API_KEY" not in failed else self._original_groq_key
-            self._original_spotify_client_id = self.spotify_client_id_edit.text().strip() if "SPOTIFY_CLIENT_ID" not in failed else self._original_spotify_client_id
-            self._original_spotify_client_secret = self.spotify_client_secret_edit.text().strip() if "SPOTIFY_CLIENT_SECRET" not in failed else self._original_spotify_client_secret
-            self._original_youtube_key = self.youtube_key_edit.text().strip() if "YOUTUBE_API_KEY" not in failed else self._original_youtube_key
+            failed_set = set(failed)
+            for key, value in secret_updates.items():
+                if key in failed_set:
+                    session_secrets[key] = value
+                else:
+                    session_secrets.pop(key, None)
+            self._original_gemini_key = self.gemini_key_edit.text().strip() if "GEMINI_API_KEY" not in failed_set else self._original_gemini_key
+            self._original_openai_key = self.openai_key_edit.text().strip() if "OPENAI_API_KEY" not in failed_set else self._original_openai_key
+            self._original_anthropic_key = self.anthropic_key_edit.text().strip() if "ANTHROPIC_API_KEY" not in failed_set else self._original_anthropic_key
+            self._original_custom_key = self.custom_key_edit.text().strip() if "CUSTOM_API_KEY" not in failed_set else self._original_custom_key
+            self._original_elevenlabs_key = self.elevenlabs_key_edit.text().strip() if "ELEVENLABS_API_KEY" not in failed_set else self._original_elevenlabs_key
+            self._original_groq_key = self.groq_key_edit.text().strip() if "GROQ_API_KEY" not in failed_set else self._original_groq_key
+            self._original_spotify_client_id = self.spotify_client_id_edit.text().strip() if "SPOTIFY_CLIENT_ID" not in failed_set else self._original_spotify_client_id
+            self._original_spotify_client_secret = self.spotify_client_secret_edit.text().strip() if "SPOTIFY_CLIENT_SECRET" not in failed_set else self._original_spotify_client_secret
+            self._original_youtube_key = self.youtube_key_edit.text().strip() if "YOUTUBE_API_KEY" not in failed_set else self._original_youtube_key
             if failed:
                 QMessageBox.warning(
                     self, "Settings",
@@ -1162,6 +1191,20 @@ class AssistantTabMixin:
         old_audio_output = getattr(config, "AUDIO_OUTPUT_DEVICE", "default")
         for key, value in changed.items():
             setattr(config, key, value)
+        if "CALL_MODE_ENABLED" in changed:
+            try:
+                from call_ears import get_call_session
+
+                session = get_call_session()
+                if changed["CALL_MODE_ENABLED"]:
+                    if not session.enabled:
+                        app_key = str(getattr(config, "CALL_APP", "auto") or "auto").strip().lower()
+                        app_name = "Discord" if app_key in ("", "auto") else app_key.capitalize()
+                        session.start_call(app_name=app_name)
+                elif session.enabled:
+                    session.end_call()
+            except Exception as e:
+                startup_logging.warn_once("call mode toggle", e)
         if "PHONE_REMOTE_ENABLED" in changed:  # else its error popped up on every change
             import phone_remote
             remote_error = phone_remote.start()
@@ -1178,7 +1221,7 @@ class AssistantTabMixin:
             discord_error = discord_bot.start()
             if discord_error and self.discord_enabled_check.isChecked():
                 QMessageBox.warning(self, "Discord bot", discord_error)
-            QTimer.singleShot(4000, self._refresh_discord_status)
+            QTimer.singleShot(4000, self, self._refresh_discord_status)
 
         if old_preset != getattr(config, "SECURITY_PRESET", "balanced"):
             try:

@@ -59,11 +59,14 @@ def _build_app_icon(size: int = 64, theme: dict = None) -> "QIcon":
 
 
 def _build_tray_icon(window: CompanionWindow, app: QApplication) -> QSystemTrayIcon:
+    from PySide6.QtWidgets import QWidget
+
+    parent = window if isinstance(window, QWidget) else None
     icon = _build_app_icon(theme=_theme(window.settings))
-    tray = QSystemTrayIcon(icon)
+    tray = QSystemTrayIcon(icon, parent)
     tray.setToolTip(config.ASSISTANT_NAME)
 
-    menu = QMenu()
+    menu = QMenu(parent)
     menu.setAttribute(Qt.WA_TranslucentBackground)
     menu.setStyleSheet(_build_menu_style(window.settings))
     menu.aboutToShow.connect(lambda: menu.setStyleSheet(_build_menu_style(window.settings)))
@@ -80,6 +83,7 @@ def _build_tray_icon(window: CompanionWindow, app: QApplication) -> QSystemTrayI
     quit_action.triggered.connect(app.quit)
 
     tray.setContextMenu(menu)
+    tray._menu = menu  # retain explicit Python reference alongside Qt parent ownership
     tray.activated.connect(lambda reason: _toggle() if reason == QSystemTrayIcon.Trigger else None)
     tray.show()
     return tray

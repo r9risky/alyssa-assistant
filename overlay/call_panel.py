@@ -100,14 +100,16 @@ class CallPanelWidget(_TopmostWindowMixin, QWidget):
         self.apply_theme()
 
         # Session callbacks fire on worker/audio threads; the signals queue them onto the GUI thread.
-        self._bus = _CallPanelSignals()
+        self._bus = _CallPanelSignals(self)
         self._bus.state_changed.connect(self._on_session_state)
         self._bus.caption_received.connect(self._on_caption)
         self._bus.levels_updated.connect(self._on_levels)
 
-        self.session.add_state_listener(self._bus.state_changed.emit)
-        self.session.add_caption_listener(self._bus.caption_received.emit)
-        self.session.add_levels_listener(self._bus.levels_updated.emit)
+        self._listeners_detached = False
+        self.session.add_state_listener(self._emit_state_changed)
+        self.session.add_caption_listener(self._emit_caption)
+        self.session.add_levels_listener(self._emit_levels)
+        self.destroyed.connect(self._detach_session_listeners)
 
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(33)
@@ -117,6 +119,51 @@ class CallPanelWidget(_TopmostWindowMixin, QWidget):
         self.setFixedWidth(_PANEL_WIDTH)
         self.adjustSize()
         self.hide()
+
+    def _emit_state_changed(self):
+        from .widgets import is_qt_object_valid, safe_emit
+
+        if not (is_qt_object_valid(self) and safe_emit(self._bus, self._bus.state_changed)):
+            self._detach_session_listeners()
+
+    def _emit_caption(self, speaker: str, text: str):
+        from .widgets import is_qt_object_valid, safe_emit
+
+        if not (is_qt_object_valid(self) and safe_emit(self._bus, self._bus.caption_received, speaker, text)):
+            self._detach_session_listeners()
+
+    def _emit_levels(self, you: float, her: float, call: float):
+        from .widgets import is_qt_object_valid, safe_emit
+
+        if not (is_qt_object_valid(self) and safe_emit(self._bus, self._bus.levels_updated, you, her, call)):
+            self._detach_session_listeners()
+
+    def _detach_session_listeners(self, *_args):
+        if getattr(self, "_listeners_detached", False):
+            return
+        self._listeners_detached = True
+        session = getattr(self, "session", None)
+        if session is None:
+            return
+        for method_name, cb in (
+            ("remove_state_listener", self._emit_state_changed),
+            ("remove_caption_listener", self._emit_caption),
+            ("remove_levels_listener", self._emit_levels),
+        ):
+            remover = getattr(session, method_name, None)
+            if callable(remover):
+                try:
+                    remover(cb)
+                except Exception:
+                    pass
+
+    def closeEvent(self, event):
+        from .widgets import is_qt_object_valid
+
+        self._detach_session_listeners()
+        if is_qt_object_valid(getattr(self, "_anim_timer", None)):
+            self._anim_timer.stop()
+        super().closeEvent(event)
 
     def _init_ui(self):
         layout = QVBoxLayout(self)

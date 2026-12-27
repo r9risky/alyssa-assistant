@@ -461,7 +461,8 @@ try:
 except ImportError:  # an older Alyssa.exe running this newer config.py
     _user_settings = None
 if _user_settings is not None:
-    _applied = _user_settings.apply(globals(), skip=_cred.SECRET_ENV_VARS)  # keys live in the keyring
+    _skip_keys = set(_cred.SECRET_ENV_VARS) | {"CALL_MODE_ENABLED"}
+    _applied = _user_settings.apply(globals(), skip=_skip_keys)  # keys live in keyring; call mode is transient
     if "SECURITY_PRESET" in _applied and "SECURITY_PERMISSIONS" not in _applied:
         # Derive permissions from the saved preset (actions/confirmation.py hydrates it)
         # instead of letting the default balanced dict silently override "careful".

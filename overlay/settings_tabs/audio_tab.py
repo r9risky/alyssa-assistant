@@ -229,7 +229,16 @@ class AudioTabMixin:
             "📞",
         )
         self.call_mode_enabled_check = QCheckBox("Enable Call Mode (Voice chat / meeting relay)")
-        self.call_mode_enabled_check.setChecked(bool(getattr(config, "CALL_MODE_ENABLED", False)))
+        try:
+            from call_ears import get_call_session
+
+            call_active = bool(get_call_session().enabled or getattr(config, "CALL_MODE_ENABLED", False))
+        except Exception:
+            call_active = bool(getattr(config, "CALL_MODE_ENABLED", False))
+        self.call_mode_enabled_check.setChecked(call_active)
+        self.call_mode_enabled_check.setToolTip(
+            "Starts or stops the active Call Mode session (not saved across restarts)."
+        )
         self.call_mode_enabled_check.toggled.connect(self._queue_assistant_apply)
         self._add_row(call_form, "Call relay:", self.call_mode_enabled_check)
 

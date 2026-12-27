@@ -42,7 +42,7 @@ from .rendering import _BASE_DIR, render_character
 from .theming import (
     _HoverPress, _theme, build_nav_icon, build_voice_browser_style,
 )
-from .widgets import CompanionWindow
+from .widgets import CompanionWindow, is_qt_object_valid, safe_emit
 from .settings_tabs.assistant_tab import AssistantTabMixin
 from .settings_tabs.engine_tab import EngineTabMixin
 from .settings_tabs.audio_tab import AudioTabMixin
@@ -385,9 +385,9 @@ class VoiceBrowserDialog(QDialog):
         import voice as voice_module
         try:
             voices = voice_module.list_edge_voices(force_refresh=force_refresh)
-            self._voices_loaded_signal.emit(True, "", voices)
+            safe_emit(self, self._voices_loaded_signal, True, "", voices)
         except Exception as e:
-            self._voices_loaded_signal.emit(False, str(e), [])
+            safe_emit(self, self._voices_loaded_signal, False, str(e), [])
 
     def _on_voices_loaded(self, ok: bool, message: str, voices: list):
         if not ok:
@@ -596,14 +596,22 @@ class ConfigDialog(QDialog, AssistantTabMixin, EngineTabMixin, AudioTabMixin,
         page_width = max(0, self.width() - self.tabs.navigation.width() - 48)
         compact = page_width < 560
 
+        alive_forms = []
         for form in self._responsive_forms:
-            form.setRowWrapPolicy(
-                QFormLayout.WrapAllRows if compact else QFormLayout.WrapLongRows
-            )
-            form.setLabelAlignment(
-                Qt.AlignLeft | Qt.AlignVCenter
-                if compact else Qt.AlignRight | Qt.AlignVCenter
-            )
+            if not is_qt_object_valid(form):
+                continue
+            try:
+                form.setRowWrapPolicy(
+                    QFormLayout.WrapAllRows if compact else QFormLayout.WrapLongRows
+                )
+                form.setLabelAlignment(
+                    Qt.AlignLeft | Qt.AlignVCenter
+                    if compact else Qt.AlignRight | Qt.AlignVCenter
+                )
+                alive_forms.append(form)
+            except RuntimeError:
+                pass
+        self._responsive_forms = alive_forms
 
         if hasattr(self, "footer_status_label"):
             self.footer_status_label.setVisible(not compact)
@@ -826,8 +834,16 @@ class ConfigDialog(QDialog, AssistantTabMixin, EngineTabMixin, AudioTabMixin,
         """Drop then re-add plugin GUI tabs after reload_plugins(); keep current row if still valid."""
         current_row = self.tabs.navigation.currentRow()
         built_in_count = self.tabs.count() - self._plugin_gui_tab_count
+        removed_forms = set()
         for _ in range(self._plugin_gui_tab_count):
+            page = self.tabs.pages.widget(built_in_count)
+            if page is not None:
+                removed_forms.update(page.findChildren(QFormLayout))
             self.tabs.removeTab(built_in_count)
+        self._responsive_forms = [
+            f for f in self._responsive_forms
+            if f not in removed_forms and is_qt_object_valid(f)
+        ]
         self._add_plugin_gui_tabs()
         self.tabs.apply_filter()
         if 0 <= current_row < self.tabs.count():
@@ -1067,7 +1083,7 @@ class ConfigDialog(QDialog, AssistantTabMixin, EngineTabMixin, AudioTabMixin,
                     ok = result[0]
                     models = result[2] if len(result) > 2 else []
                     if ok and models:
-                        self._quiet_models_loaded_signal.emit(p, models)
+                        safe_emit(self, self._quiet_models_loaded_signal, p, models)
                 except Exception:
                     pass
             threading.Thread(target=_fetch, daemon=True).start()
@@ -1126,9 +1142,10 @@ class ConfigDialog(QDialog, AssistantTabMixin, EngineTabMixin, AudioTabMixin,
     def _gather_assistant_values(self) -> dict:
         values = AssistantTabMixin._gather_assistant_values(self)
         allowed = getattr(self, "_credential_commit_names", frozenset())
+        session_secrets = getattr(self, "_session_secrets", None) or {}
         for _edit_attr, name, original_attr, _status_attr in self._CREDENTIAL_EDIT_SPECS:
             if name not in allowed:
-                values[name] = getattr(self, original_attr)
+                values[name] = session_secrets.get(name, getattr(self, original_attr))
         return values
 
     def _commit_credential_names(self, names):
